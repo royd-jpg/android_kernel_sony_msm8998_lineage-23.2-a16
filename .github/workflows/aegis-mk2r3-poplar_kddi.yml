@@ -47,9 +47,16 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 #       not depend on that header declaring them at all; arg counts come from the declaration.
 #   (5) lookup_fast() uses `goto unlazy` (returning -ECHILD there would leak rcu_read_lock).
 #   (6) The sus_path readdir helper derives its struct accessor from the actual struct sus_path layout.
-# v.20261129-r3h — Formatting only. The two heredoc bodies in the SUSFS apply step (<<'EOF') and in Preflight
-#   (<<'PROBES') sat at column 0 while every other block-scalar line sat at the block indentation; both are now
-#   indented with their terminators, so no line depends on the parser accepting outdented scalar content.
+# v.20261129-r3h — Formatting only. The two heredoc bodies (<<'EOF' in the SUSFS apply step, <<'PROBES' in
+#   Preflight) sat at column 0 while every other block-scalar line sat at the block indentation; both are indented
+#   with their terminators now.
+# v.20261129-r3i — Two patcher bugs found by reading the expanded step before it reached the write phase:
+#   (1) get() served the stale on-disk text, so on a multi-edit file (fs/namei.c: include + extern + two hooks)
+#       every edit started from the original and overwrote the previous one -- only the last hook per file would
+#       have survived. get() now returns the pending edit when there is one; NEW is the working copy.
+#   (2) The post-write verification re-read through that same cache, so files that carried no "susfs" before the
+#       rewrite (fs/stat.c, fs/open.c, fs/readdir.c, ...) always reported "rewrite dropped the hook text".
+#       Verification now re-reads from disk.
 # ─────────────────────────────────────────────────────────────────────────────
 # WHAT THIS BUILDS
 #   arm64 Linux 4.4.302 for the Sony Xperia XZ1 SOV36 (poplar_kddi, msm8998), from the LineageOS 23.2 tree, with
@@ -551,6 +558,9 @@ jobs:
           NEW = {}
 
           def get(rel):
+              """Working copy: a pending edit wins, otherwise the on-disk text is loaded once."""
+              if rel in NEW:
+                  return NEW[rel]
               if rel not in TEXT:
                   p = os.path.join(root, rel)
                   if not os.path.isfile(p):
@@ -558,6 +568,10 @@ jobs:
                   with open(p, encoding="utf-8", errors="surrogateescape") as f:
                       TEXT[rel] = f.read()
               return TEXT[rel]
+
+          def disk(rel):
+              with open(os.path.join(root, rel), encoding="utf-8", errors="surrogateescape") as f:
+                  return f.read()
 
           def have(rel):
               return os.path.isfile(os.path.join(root, rel))
@@ -620,7 +634,7 @@ jobs:
           def extern(rel, name, fallback, guard):
               inc(rel, "#ifdef %s" % guard, decl(name) or fallback, "#endif")
 
-          def call(rel, name, defaults, guard):
+          def call(rel, name, defaults):
               d = decl(name)
               n = len(defaults) if d is None else arity(d)
               if n == 0:
@@ -634,7 +648,7 @@ jobs:
 
           def check_in(rel, func_re, needle, label=""):
               """Assert `needle` sits inside the function matched by func_re."""
-              txt = NEW.get(rel, get(rel))
+              txt = get(rel)
               m = re.search(func_re, txt, re.M)
               if not m:
                   sys.exit("::error::%s: %s: function %r not found after patching" % (rel, label, func_re))
@@ -744,7 +758,7 @@ jobs:
                     ("""#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
           	%s;
           #endif""" % call("fs/stat.c", "susfs_sus_kstat_spoof_generic_fillattr",
-                            ["inode", "stat"], "CONFIG_KSU_SUSFS_SUS_KSTAT")).replace("          ", ""),
+                            ["inode", "stat"])).replace("          ", ""),
                     label="sus_kstat generic_fillattr")
 
           # ---------------------------------------------------------------- open_redirect: fs/open.c
@@ -756,7 +770,7 @@ jobs:
                     ("""#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
           	%s;
           #endif""" % call("fs/open.c", "susfs_open_redirect_spoof_do_sys_openat",
-                            ["&tmp", "&flags"], "CONFIG_KSU_SUSFS_OPEN_REDIRECT")).replace("          ", ""),
+                            ["&tmp", "&flags"])).replace("          ", ""),
                     after=True, label="open_redirect do_sys_open")
 
           # ---------------------------------------------------------------- spoof_uname: kernel/sys.c
@@ -778,7 +792,7 @@ jobs:
           		return -EFAULT;
           	return 0;
           }
-          """ % call("kernel/sys.c", "susfs_spoof_uname", ["&tmp"], "CONFIG_KSU_SUSFS_SPOOF_UNAME")).replace("          ", ""),
+          """ % call("kernel/sys.c", "susfs_spoof_uname", ["&tmp"])).replace("          ", ""),
                   label="spoof_uname newuname")
 
           # ---------------------------------------------------------------- spoof_cmdline: fs/proc/cmdline.c
@@ -798,8 +812,7 @@ jobs:
           	seq_printf(m, "%%s\\n", saved_command_line);
           	return 0;
           }
-          """ % call("fs/proc/cmdline.c", "susfs_spoof_cmdline_or_bootconfig", ["m"],
-                     "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG")).replace("          ", ""),
+          """ % call("fs/proc/cmdline.c", "susfs_spoof_cmdline_or_bootconfig", ["m"])).replace("          ", ""),
                   label="spoof_cmdline cmdline_proc_show")
 
           # ---------------------------------------------------------------- sus_map: fs/proc/task_mmu.c
@@ -827,18 +840,18 @@ jobs:
           for rel, func, must in (
                   ("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "copy_to_user(name, &tmp, sizeof(tmp))"),
                   ("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", "saved_command_line")):
-              txt = NEW[rel]
+              txt = get(rel)
               m = re.search(func, txt, re.M)
               end = txt.find("\n}\n", m.end())
               if end < 0 or must not in txt[m.end():end]:
                   sys.exit("::error::%s: %s: replacement lost real behaviour (%s)" % (rel, func, must))
 
-          # ---------------------------------------------------------------- write, then re-read
+          # ---------------------------------------------------------------- write, then verify from disk
           for rel, txt in NEW.items():
               with open(os.path.join(root, rel), "w", encoding="utf-8", errors="surrogateescape") as f:
                   f.write(txt)
           for rel in NEW:
-              if rel != "fs/susfs.c" and "susfs" not in get(rel):
+              if rel != "fs/susfs.c" and "susfs" not in disk(rel):
                   sys.exit("::error::%s: rewrite dropped the hook text" % rel)
           print("hook sites installed in %d files" % len(NEW))
           PY
