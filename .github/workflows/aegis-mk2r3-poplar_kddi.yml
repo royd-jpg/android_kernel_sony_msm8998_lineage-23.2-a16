@@ -37,6 +37,9 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 # v.20261129-r3e — Install toolchain died on "fatal: couldn't find remote ref r536225".
 #   AOSP prebuilts keep clang-rNNNNNN as directories on main; there is no remote ref named r536225.
 #   Removed the second fetch/checkout of $REV. Both clang-r536225 and clang-r547379 remain on current main.
+# v.20261129-r3f — git apply of KSUN glue patch failed with "kernel/Kbuild: No such file or directory".
+#   The glue patch paths are relative to the KernelSU-Next root. Changed to
+#   git -C KernelSU-Next apply --verbose "$PWD/$KSUN_GLUE_PATCH_SEL".
 # ─────────────────────────────────────────────────────────────────────────────
 # WHAT THIS BUILDS
 #   arm64 Linux 4.4.302 for the Sony Xperia XZ1 SOV36 (poplar_kddi, msm8998), from the LineageOS 23.2 tree, with
@@ -492,7 +495,8 @@ jobs:
           	  SUSFS v2.3.0 (faryx a9b98d40).
           EOF
           }
-          git apply --verbose "$KSUN_GLUE_PATCH_SEL"
+          # Glue patch paths are relative to KernelSU-Next root
+          git -C KernelSU-Next apply --verbose "$PWD/$KSUN_GLUE_PATCH_SEL"
           grep -q 'SUSFS_MAGIC' KernelSU-Next/kernel/supercall/supercall.c || { echo "::error::SUSFS_MAGIC dispatch missing in supercall.c"; exit 1; }
           grep -q 'susfs_init();' KernelSU-Next/kernel/core/init.c || { echo "::error::susfs_init() call missing in core/init.c"; exit 1; }
           grep -q 'susfs_try_umount(old_uid, new_uid)' KernelSU-Next/kernel/hook/setuid_hook.c || { echo "::error::try_umount call missing in setuid_hook.c"; exit 1; }
