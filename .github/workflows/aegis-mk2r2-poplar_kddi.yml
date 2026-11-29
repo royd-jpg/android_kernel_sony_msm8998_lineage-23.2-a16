@@ -80,6 +80,16 @@ on:
         required: true
         default: true
         type: boolean
+      ksun_version:
+        description: "KernelSU-Next version (only with enable_ksun=true): commit of the legacy-poplar history checked out in the KernelSU-Next submodule. 33317 = the branch gitlink. The SUSFS glue patch applies only to the first three; 33129 (tag v3.2.0-legacy) needs enable_susfs=false."
+        required: true
+        default: "33316 (59938c96)"
+        type: choice
+        options:
+          - "33317 (78e957a7, branch gitlink)"
+          - "33316 (59938c96)"
+          - "33315 (2950be24)"
+          - "33129 (v3.2.0-legacy, 9b08e888)"
       enable_susfs:
         description: "Add SUSFS (requires enable_ksun=true): faryx a9b98d40 SUSFS core + patches/ksun-poplar-susfs-glue.patch (KSUN side); manual hooks kept"
         required: true
@@ -182,6 +192,7 @@ jobs:
       TC: ${{ github.workspace }}/toolchains
       BRANCH: ${{ inputs.branch }}
       ENABLE_KSUN: ${{ inputs.enable_ksun }}
+      KSUN_VERSION_CHOICE: ${{ inputs.ksun_version }}
       ENABLE_SUSFS: ${{ inputs.enable_susfs }}
       ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
       ENABLE_BBG: ${{ inputs.enable_bbg }}
@@ -199,7 +210,8 @@ jobs:
       KSUN_GLUE_PATCH: patches/ksun-poplar-susfs-glue.patch
       KSUN_GLUE_SHA256: 2235d7fa1003c0153b977bcb1039b8dfcf9878548c03179fb64061b2386e6049
       # KernelSU-Next gitlinks the glue patch was written for: legacy-poplar (compile-verified) and legacy-lilac-compat (apply-check only)
-      KSUN_PIN_SHAS: 78e957a708037170ac7190db8b013c0a327d186a 3a4f77ea5115ef52ef73f3fecf0ae851af758a0e
+      # Also allowed: 59938c96 (KSU_VERSION 33316) and 2950be24 (33315), the older legacy-poplar commits the glue patch apply-checks on (selectable via input ksun_version).
+      KSUN_PIN_SHAS: 78e957a708037170ac7190db8b013c0a327d186a 3a4f77ea5115ef52ef73f3fecf0ae851af758a0e 59938c963d54444ba4a94f2992e32ca566a6d643 2950be24cad428f6643360a40c9466a5eea89c99
       IN_KERNEL_SHA: ${{ inputs.kernel_sha }}
       # NoMount upstream (maxsteeel/nomount): tag v2.3.0-720 = driver protocol v23 (module.prop version=v2.3.0); the tag must resolve to this exact commit (short id ab93ee3).
       NOMOUNT_REPO: https://github.com/maxsteeel/nomount.git
@@ -245,6 +257,9 @@ jobs:
           fi
           if [ "$ENABLE_SUSFS" = "true" ] && [ "$ENABLE_KSUN" != "true" ]; then
             echo "::error::enable_susfs=true requires enable_ksun=true (SUSFS is driven by KernelSU-Next)"; exit 1
+          fi
+          if [ "$ENABLE_SUSFS" = "true" ] && [[ "$KSUN_VERSION_CHOICE" == "33129 "* ]]; then
+            echo "::error::ksun_version=33129 (v3.2.0-legacy) predates the layout the SUSFS glue patch applies to; set enable_susfs=false"; exit 1
           fi
           echo "inputs OK"
 
@@ -314,6 +329,18 @@ jobs:
           case "$status" in
             [-+U]*) echo "::error::KernelSU-Next not at the pinned commit ($status)"; exit 1 ;;
           esac
+          # Optional older KernelSU-Next (input ksun_version). KSU_VERSION = 30000 + commit count + offset from the checked-out Kbuild (289 on the legacy-poplar tip, 150 on v3.2.0-legacy).
+          case "$KSUN_VERSION_CHOICE" in
+            "33316 "*) KSUN_WANT=59938c963d54444ba4a94f2992e32ca566a6d643 ;;
+            "33315 "*) KSUN_WANT=2950be24cad428f6643360a40c9466a5eea89c99 ;;
+            "33129 "*) KSUN_WANT=9b08e88862000d5c50fb2e43a5b75123cf472e54 ;;
+            *)         KSUN_WANT="" ;;
+          esac
+          if [ "$ENABLE_KSUN" = "true" ] && [ -n "$KSUN_WANT" ]; then
+            git -C KernelSU-Next cat-file -e "$KSUN_WANT^{commit}" || { echo "::error::$KSUN_WANT not in the KernelSU-Next submodule history"; exit 1; }
+            git -C KernelSU-Next checkout -q --detach "$KSUN_WANT"
+            echo "KSUN override: $(git -C KernelSU-Next rev-parse HEAD)  commits: $(git -C KernelSU-Next rev-list --count HEAD)  expected KSU_VERSION: $((30000 + $(git -C KernelSU-Next rev-list --count HEAD) + $(sed -n 's/.*expr 30000 + \$(KSU_GIT_VERSION) + \([0-9]*\).*/\1/p' KernelSU-Next/kernel/Kbuild | head -1)))"
+          fi
           [ -L drivers/kernelsu ] || { echo "::error::drivers/kernelsu symlink missing"; exit 1; }
           [ -f drivers/kernelsu/Kconfig ] || { echo "::error::drivers/kernelsu/Kconfig unreachable through symlink"; exit 1; }
 
@@ -371,7 +398,7 @@ jobs:
               *) echo "::error::KernelSU-Next is at $ksun_head; the glue patch is only checked for: $KSUN_PIN_SHAS"; exit 1 ;;
             esac
             if [ "$ksun_head" != "${KSUN_PIN_SHAS%% *}" ]; then
-              echo "::notice::KernelSU-Next $ksun_head (legacy-lilac-compat): the glue patch apply-checks on it but it was not compile-tested there"
+              echo "::notice::KernelSU-Next $ksun_head is not the compile-verified pin ${KSUN_PIN_SHAS%% *}: the glue patch apply-checks on it but it was not compile-tested there"
             fi
             # KSUN's KSU_SUSFS Kconfig depends on THREAD_INFO_IN_TASK (SUSFS stores per-task flags in thread_info).
             grep -q 'select THREAD_INFO_IN_TASK' arch/arm64/Kconfig \
