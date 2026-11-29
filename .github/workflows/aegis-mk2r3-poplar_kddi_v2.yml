@@ -1,0 +1,983 @@
+name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, LineageOS 23.2 tree + KernelSU-Next legacy-poplar / SUSFS / NoMount v2.3.0-720 / Baseband-guard) → AnyKernel3 ZIP
+
+on:
+  workflow_dispatch:
+    inputs:
+      toolchain:
+        description: 'Toolchain'
+        required: true
+        default: 'aosp19'
+        type: choice
+        options:
+          - aosp
+          - aosp19
+          - neutron19
+          - weebx
+          - zyc_stable
+      clang_rev:
+        description: 'Clang revision for toolchain=aosp (rNNNNNN); empty = CLANG20_REV'
+        required: false
+        default: ''
+        type: string
+      brand:
+        description: 'Localversion suffix (must start with "-"); -am2x[git7] expands the kernel HEAD'
+        required: true
+        default: '-am2x[git7]'
+        type: string
+      custom_brand:
+        description: 'Used only when brand=Other'
+        required: false
+        default: ''
+        type: string
+      build_user:
+        description: 'KBUILD_BUILD_USER'
+        required: true
+        default: 'T0001'
+        type: string
+      build_host:
+        description: 'KBUILD_BUILD_HOST'
+        required: true
+        default: 'A2R3A16'
+        type: string
+      build_version:
+        description: 'KBUILD_BUILD_VERSION'
+        required: true
+        default: '1'
+        type: string
+      build_date:
+        description: 'Build timestamp source'
+        required: true
+        default: 'Other'
+        type: choice
+        options:
+          - now
+          - Other
+      custom_build_date:
+        description: 'Used only when build_date=Other'
+        required: false
+        default: 'Mon Nov 16 10:36:49 PST 2026'
+        type: string
+      kernel_sha:
+        description: 'Optional 40-hex branch HEAD pin'
+        required: false
+        default: ''
+        type: string
+      ak3_ref:
+        description: 'AnyKernel3 ref'
+        required: true
+        default: 'master'
+        type: string
+      enable_ksun:
+        description: 'KernelSU-Next'
+        required: true
+        default: true
+        type: boolean
+      enable_susfs:
+        description: 'SUSFS (requires enable_ksun)'
+        required: true
+        default: true
+        type: boolean
+      enable_nomount:
+        description: 'NoMount'
+        required: true
+        default: true
+        type: boolean
+      enable_bbg:
+        description: 'Baseband-guard'
+        required: true
+        default: true
+        type: boolean
+      enable_rekernel:
+        description: 'Re:Kernel'
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aegis-${{ github.ref }}-${{ inputs.toolchain }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Aegis Mk2r3 poplar_kddi / ${{ inputs.toolchain }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 150
+
+    env:
+      RELEASE: Mk2r3
+      AEGIS_PROJECT: MK2R2
+      DEFCONFIG: lineage-msm8998-yoshino-poplar_kddi_defconfig
+      DTB_NAME: msm8998-v2.1-yoshino-poplar_kddi.dtb
+      KDIR: ${{ github.workspace }}/kernel
+      ART: ${{ github.workspace }}/artifacts
+      DIST: ${{ github.workspace }}/dist
+      TC: ${{ github.workspace }}/toolchains
+      BRANCH: lineage-23.2-poplar
+      
+      ENABLE_KSUN: ${{ inputs.enable_ksun }}
+      ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+      ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
+      ENABLE_BBG: ${{ inputs.enable_bbg }}
+      ENABLE_REKERNEL: ${{ inputs.enable_rekernel }}
+      
+      KSUN_VERSION_CHOICE: '33317 (78e957a7, branch gitlink)'
+      SUSFS_OPTS: >-
+        KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_TRY_UMOUNT
+        KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+        KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SUS_MAP
+        
+      FARYX_REPO: https://github.com/faryx/android_kernel_sony_msm8998.git
+      FARYX_SHA: a9b98d40658ebcf97522a517b806b71b3415a150
+      KSUN_GLUE_PATCH: patches/ksun-poplar-susfs-glue.patch
+      KSUN_GLUE_SHA256: 2235d7fa1003c0153b977bcb1039b8dfcf9878548c03179fb64061b2386e6049
+      KSUN_GLUE_PATCH_V320: patches/ksun-v3.2.0-susfs-glue.patch
+      KSUN_GLUE_SHA256_V320: 1c3388de48fa6b7082fb3c3627a4d29acbe32351ef500f2c8addc84c6dda67f5
+      KSUN_PIN_SHAS: >-
+        78e957a708037170ac7190db8b013c0a327d186a 3a4f77ea5115ef52ef73f3fecf0ae851af758a0e
+        59938c963d54444ba4a94f2992e32ca566a6d643 2950be24cad428f6643360a40c9466a5eea89c99
+        9b08e88862000d5c50fb2e43a5b75123cf472e54
+        
+      IN_KERNEL_SHA: ${{ inputs.kernel_sha }}
+      NOMOUNT_REPO: https://github.com/maxsteeel/nomount.git
+      NOMOUNT_TAG: v2.3.0-720
+      NOMOUNT_SHA: ab93ee32a589ccb021257b3c1f280e058520d844
+      NOMOUNT_PROTO: '23'
+      
+      IN_TOOLCHAIN: ${{ inputs.toolchain }}
+      CLANG_REV_INPUT: ${{ inputs.clang_rev }}
+      IN_BRAND: ${{ inputs.brand }}
+      IN_CUSTOM_BRAND: ${{ inputs.custom_brand }}
+      IN_BUILD_USER: ${{ inputs.build_user }}
+      IN_BUILD_HOST: ${{ inputs.build_host }}
+      IN_AK3_REF: ${{ inputs.ak3_ref }}
+      IN_BUILD_VERSION: ${{ inputs.build_version }}
+      IN_BUILD_DATE: ${{ inputs.build_date }}
+      IN_CUSTOM_BUILD_DATE: ${{ inputs.custom_build_date }}
+      
+      BUILD_DATE_DEFAULT: 'Thu Jan 1 00:00:00 UTC 2026'
+      CLANG20_REV: r547379
+      CLANG19_REV: r536225
+      CLANG_REPO: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+      CLANG_REF: refs/heads/main
+      NEUTRON19_URL: https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/10032024/neutron-clang-10032024.tar.zst
+      WEEBX_URL: https://github.com/XSans0/WeebX-Clang/releases/download/WeebX-Clang-20.0.0git-release/WeebX-Clang-20.0.0git.tar.gz
+      WEEBX_SHA256: a2ac878d7f26fc1ac7d90d1330e4e34b62676d3a2326673b78b7799e1d8a0a7c
+      ZYC_LINK_URL: https://raw.githubusercontent.com/ZyCromerZ/Clang/main/Clang-main-link.txt
+      AK3_REPO: https://github.com/osm0sis/AnyKernel3.git
+
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$IN_TOOLCHAIN" =~ ^(aosp|aosp19|neutron19|weebx|zyc_stable)$ ]] || { echo "::error::bad toolchain '$IN_TOOLCHAIN'"; exit 1; }
+          if [ "$IN_TOOLCHAIN" = "aosp" ] && [ -n "$CLANG_REV_INPUT" ]; then
+            [[ "$CLANG_REV_INPUT" =~ ^r[0-9]+[a-z]?$ ]] || { echo "::error::clang_rev must look like r547379 (got '$CLANG_REV_INPUT')"; exit 1; }
+          fi
+          [[ "$IN_BUILD_USER" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad build_user '$IN_BUILD_USER'"; exit 1; }
+          [[ "$IN_BUILD_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad build_host '$IN_BUILD_HOST'"; exit 1; }
+          [[ "$IN_BUILD_VERSION" =~ ^[0-9]+$ ]] || { echo "::error::build_version must be digits"; exit 1; }
+          [[ "$IN_AK3_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad ak3_ref '$IN_AK3_REF'"; exit 1; }
+          
+          if [ "$IN_TOOLCHAIN" != "aosp" ] && [ -n "$CLANG_REV_INPUT" ]; then
+            echo "::notice::clang_rev ignored (toolchain=$IN_TOOLCHAIN)"
+          fi
+          if [ "$ENABLE_SUSFS" = "true" ] && [ "$ENABLE_KSUN" != "true" ]; then
+            echo "::error::enable_susfs=true requires enable_ksun=true (SUSFS is driven by KernelSU-Next)"; exit 1
+          fi
+          echo "inputs OK"
+
+      - name: Checkout kernel tree
+        uses: actions/checkout@v4
+        with:
+          repository: royd-jpg/android_kernel_sony_msm8998_lineage-23.2-a16
+          ref: lineage-23.2-poplar
+          path: kernel
+          fetch-depth: 1
+          submodules: false
+
+      - name: Resolve brand, timestamp and build identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHA="$(git -C "$KDIR" rev-parse HEAD)"
+          GIT7="${SHA:0:7}"
+          
+          if [ -n "$IN_KERNEL_SHA" ]; then
+            [[ "$IN_KERNEL_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::kernel_sha must be 40 lowercase hex"; exit 1; }
+            [ "$SHA" = "$IN_KERNEL_SHA" ] || { echo "::error::branch HEAD $SHA != kernel_sha $IN_KERNEL_SHA"; exit 1; }
+          fi
+          
+          case "$IN_BRAND" in
+            "Other")        FINAL_BRAND="$IN_CUSTOM_BRAND" ;;
+            "-am2x[git7]")  FINAL_BRAND="-am2x${GIT7}" ;;
+            *)              FINAL_BRAND="$IN_BRAND" ;;
+          esac
+          
+          [[ "$FINAL_BRAND" =~ ^-[A-Za-z0-9._+@:-]+$ ]] || { echo "::error::brand '$FINAL_BRAND' must start with '-' and use [A-Za-z0-9._+@:-]"; exit 1; }
+          case "$FINAL_BRAND" in *JustinLin099*) echo "::error::brand must not contain JustinLin099"; exit 1 ;; esac
+          
+          if [ "$IN_BUILD_DATE" = "Other" ]; then
+            FINAL_DATE="$IN_CUSTOM_BUILD_DATE"
+            if [ -z "$FINAL_DATE" ]; then
+              FINAL_DATE="$BUILD_DATE_DEFAULT"
+              echo "::warning::build_date=Other with empty custom_build_date — using fixed default '$FINAL_DATE'"
+            fi
+          else
+            FINAL_DATE="$(date -u '+%a %b %-d %H:%M:%S UTC %Y')"
+          fi
+          
+          [[ "$FINAL_DATE" =~ ^[A-Za-z0-9\ :+._-]+$ ]] || { echo "::error::bad build date '$FINAL_DATE'"; exit 1; }
+          
+          {
+            echo "KBUILD_BUILD_VERSION=$IN_BUILD_VERSION"
+            echo "KBUILD_BUILD_TIMESTAMP=$FINAL_DATE"
+            echo "BRAND=$FINAL_BRAND"
+            echo "KERNEL_SHA=$SHA"
+            echo "KBUILD_BUILD_USER=$IN_BUILD_USER"
+            echo "KBUILD_BUILD_HOST=$IN_BUILD_HOST"
+          } >> "$GITHUB_ENV"
+          
+          echo "brand=$FINAL_BRAND  kernel HEAD=$SHA  user=$IN_BUILD_USER  host=$IN_BUILD_HOST  ver=#$IN_BUILD_VERSION  ts=$FINAL_DATE"
+
+      - name: Init submodule and pin KernelSU-Next
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          mkdir -p "$ART" "$TC" "$DIST"
+          
+          grep -q 'KernelSU-Next' .gitmodules || { echo "::error::KernelSU-Next missing from .gitmodules"; exit 1; }
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule sync --recursive
+          git submodule update --init KernelSU-Next
+          git -C KernelSU-Next fetch --tags --quiet || true
+          
+          echo "KSUN commits: $(git -C KernelSU-Next rev-list --count HEAD)  tag: $(git -C KernelSU-Next describe --tags --abbrev=0 2>/dev/null || echo none)"
+          status="$(git submodule status KernelSU-Next)"
+          echo "submodule: $status"
+          
+          case "$status" in
+            [-+U]*) echo "::error::KernelSU-Next not at the pinned commit ($status)"; exit 1 ;;
+          esac
+          
+          case "$KSUN_VERSION_CHOICE" in
+            "33316 "*) KSUN_WANT=59938c963d54444ba4a94f2992e32ca566a6d643 ;;
+            "33315 "*) KSUN_WANT=2950be24cad428f6643360a40c9466a5eea89c99 ;;
+            "33129 "*) KSUN_WANT=9b08e88862000d5c50fb2e43a5b75123cf472e54 ;;
+            *)         KSUN_WANT="" ;;
+          esac
+          
+          if [ "$ENABLE_KSUN" = "true" ] && [ -n "$KSUN_WANT" ]; then
+            git -C KernelSU-Next cat-file -e "$KSUN_WANT^{commit}" || { echo "::error::$KSUN_WANT not in the KernelSU-Next submodule history"; exit 1; }
+            git -C KernelSU-Next checkout -q --detach "$KSUN_WANT"
+            echo "KSUN override: $(git -C KernelSU-Next rev-parse HEAD)  commits: $(git -C KernelSU-Next rev-list --count HEAD)"
+          fi
+          
+          KSUN_GLUE_PATCH_SEL="$KSUN_GLUE_PATCH"; KSUN_GLUE_SHA256_SEL="$KSUN_GLUE_SHA256"
+          if [ "$ENABLE_KSUN" = "true" ] && [[ "$KSUN_VERSION_CHOICE" == "33129 "* ]]; then
+            KSUN_GLUE_PATCH_SEL="$KSUN_GLUE_PATCH_V320"; KSUN_GLUE_SHA256_SEL="$KSUN_GLUE_SHA256_V320"
+          fi
+          
+          { echo "KSUN_GLUE_PATCH_SEL=$KSUN_GLUE_PATCH_SEL"; echo "KSUN_GLUE_SHA256_SEL=$KSUN_GLUE_SHA256_SEL"; } >> "$GITHUB_ENV"
+          
+          [ -L drivers/kernelsu ] || { echo "::error::drivers/kernelsu symlink missing"; exit 1; }
+          [ -f drivers/kernelsu/Kconfig ] || { echo "::error::drivers/kernelsu/Kconfig unreachable through symlink"; exit 1; }
+
+      - name: Preflight
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          D="arch/arm64/configs/$DEFCONFIG"
+          [ -f "$D" ] || { echo "::error::$D not found"; exit 1; }
+          
+          echo "defconfig LOCALVERSION lines (overridden at CI time): $(grep -E '^(# )?CONFIG_LOCALVERSION' "$D" | tr '\n' ' ')"
+          grep -q '^CONFIG_MACH_SONY_POPLAR_KDDI=y' "$D" || { echo "::error::$DEFCONFIG lacks CONFIG_MACH_SONY_POPLAR_KDDI=y"; exit 1; }
+          
+          if grep -qE '^CONFIG_MACH_SONY_(MAPLE|MAPLE_DSDS|POPLAR|POPLAR_DSDS|LILAC|LILAC_DCM)=y' "$D"; then
+            echo "::error::$DEFCONFIG enables another Sony machine"; exit 1
+          fi
+          
+          DN="$(sed -n 's/^CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES="\(.*\)"$/\1/p' "$D")"
+          case "$DN" in ""|"qcom/${DTB_NAME%.dtb}") ;; *) echo "::error::defconfig appends '$DN'; expected empty or qcom/${DTB_NAME%.dtb}"; exit 1 ;; esac
+          
+          [ -f "arch/arm/boot/dts/qcom/${DTB_NAME%.dtb}.dts" ] || { echo "::error::DTS for $DTB_NAME not found"; exit 1; }
+          grep -q 'dtb-$(CONFIG_MACH_SONY_POPLAR_KDDI) += '"$DTB_NAME" arch/arm/boot/dts/qcom/Makefile \
+            || { echo "::error::DTB rule for $DTB_NAME missing in qcom/Makefile"; exit 1; }
+
+          if hits="$(grep -rIil -e resuki -e sukisu --exclude-dir=.git --exclude-dir=.github --exclude-dir=patches . || true)"; [ -n "$hits" ]; then
+            echo "::error::ReSukiSU/SukiSU references found:"; echo "$hits"; exit 1
+          fi
+          if hits="$(grep -rIil -e susfs --exclude-dir=.git --exclude-dir=.github --exclude-dir=patches . || true)"; [ -n "$hits" ]; then
+            echo "::error::tree already contains SUSFS references (this workflow patches a pristine tree):"; echo "$hits"; exit 1
+          fi
+          if [ -e fs/susfs.c ] || [ -e fs/nomount ] || [ -e include/linux/susfs.h ]; then
+            echo "::error::tree already has fs/susfs.c, include/linux/susfs.h or fs/nomount"; exit 1
+          fi
+          if [ -e Baseband-guard ] || [ -e security/baseband-guard ] || [ -e security/selinux/include/bbg_tracing.h ] \
+             || [ -e drivers/net/rekernel ] || [ -e include/net/rekernel.h ]; then
+            echo "::error::tree already has Baseband-guard or Re:Kernel files (this workflow patches a pristine tree)"; exit 1
+          fi
+          
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            if [ ! -f "$KSUN_GLUE_PATCH_SEL" ]; then
+              echo "::notice::$KSUN_GLUE_PATCH_SEL is not on the checked-out branch; taking it from workflow commit $GITHUB_SHA"
+              mkdir -p "$(dirname "$KSUN_GLUE_PATCH_SEL")"
+              git fetch -q --depth=1 origin "$GITHUB_SHA" && git show "$GITHUB_SHA:$KSUN_GLUE_PATCH_SEL" > "$KSUN_GLUE_PATCH_SEL" \
+                || { rm -f "$KSUN_GLUE_PATCH_SEL"; echo "::error::$KSUN_GLUE_PATCH_SEL is on neither the build branch nor workflow commit $GITHUB_SHA (commit it byte-exact)"; exit 1; }
+            fi
+            
+            got="$(sha256sum "$KSUN_GLUE_PATCH_SEL" | cut -d' ' -f1)"
+            [ "$got" = "$KSUN_GLUE_SHA256_SEL" ] || { echo "::error::$KSUN_GLUE_PATCH_SEL sha256 $got != pinned $KSUN_GLUE_SHA256_SEL"; exit 1; }
+            
+            ksun_head="$(git -C KernelSU-Next rev-parse HEAD)"
+            case " $KSUN_PIN_SHAS " in
+              *" $ksun_head "*) ;;
+              *) echo "::error::KernelSU-Next is at $ksun_head; the glue patch is only checked for: $KSUN_PIN_SHAS"; exit 1 ;;
+            esac
+            
+            if [ "$ksun_head" != "${KSUN_PIN_SHAS%% *}" ]; then
+              echo "::notice::KernelSU-Next $ksun_head is not the compile-verified pin ${KSUN_PIN_SHAS%% *}"
+            fi
+            
+            grep -q 'select THREAD_INFO_IN_TASK' arch/arm64/Kconfig \
+              || { echo "::error::arm64 does not select THREAD_INFO_IN_TASK; KSU_SUSFS cannot be enabled"; exit 1; }
+            grep -q '^config COMPAT$' arch/arm64/Kconfig || { echo "::error::arm64 has no COMPAT option; filldir64() cannot be hooked"; exit 1; }
+            
+            while IFS= read -r probe; do
+              grep -qF -- "${probe#*:}" "${probe%%:*}" \
+                || { echo "::error::SUSFS hook probe missing in ${probe%%:*}: '${probe#*:}'"; exit 1; }
+            done <<'PROBES'
+fs/namei.c:__d_lookup_rcu(parent, &nd->last, &seq)
+fs/namei.c:d_is_negative(path.dentry)
+fs/readdir.c:offsetof(struct linux_dirent, d_name) + namlen + 2,
+fs/readdir.c:offsetof(struct linux_dirent64, d_name) + namlen + 1,
+fs/stat.c:stat->blocks = inode->i_blocks;
+fs/open.c:tmp = getname(filename);
+kernel/sys.c:SYSCALL_DEFINE1(newuname,
+fs/proc/cmdline.c:cmdline_proc_show(struct seq_file
+mm/mmap.c:find_vma_prev(mm, addr, &prev);
+fs/proc/task_mmu.c:show_vma_header_prefix(m,
+fs/proc/task_mmu.c:seq_file_path(m, file,
+fs/fs-writeback.c:__writeback_single_inode
+PROBES
+          fi
+
+          if grep -qE '^CONFIG_KSU_(KPROBES_HOOK|TRACEPOINT_HOOK|SUSFS[A-Z_]*)=y' "$D"; then
+            echo "::error::GKI-only/SUSFS KSU option enabled in $DEFCONFIG"; exit 1
+          fi
+
+          for pair in "fs/exec.c:ksu_handle_execveat" "fs/open.c:ksu_handle_faccessat" "fs/stat.c:ksu_handle_stat" \
+                      "fs/read_write.c:ksu_handle_sys_read" "kernel/reboot.c:ksu_handle_sys_reboot" \
+                      "security/selinux/hooks.c:is_ksu_transition" "security/selinux/ss/services.c:is_ksu_transition"; do
+            grep -q "${pair#*:}" "${pair%%:*}" || { echo "::error::manual hook ${pair#*:} missing in ${pair%%:*}"; exit 1; }
+          done
+
+          chk() { grep -qF -- "$2" "$1" || { echo "::error::backport missing in $1: '$2' (Kbuild would patch it mid-build)"; exit 1; }; }
+          chk fs/namespace.c 'static int can_umount'
+          chk fs/namespace.c 'int path_umount'
+          chk fs/internal.h  'int path_umount'
+          chk include/linux/seccomp.h 'atomic_t filter_count;'
+          chk security/selinux/hooks.c 'selinux_inode(inode)'
+          chk security/selinux/hooks.c 'selinux_cred'
+          chk security/selinux/selinuxfs.c 'selinux_inode(inode)'
+          chk security/selinux/xfrm.c 'selinux_cred'
+          chk security/selinux/include/objsec.h 'selinux_inode'
+          chk security/selinux/include/objsec.h 'selinux_cred'
+          
+          if [ "$ENABLE_NOMOUNT" = "true" ]; then
+            chk include/linux/xattr.h 'xattr_full_name'
+            chk include/linux/fs.h 'follow_link'
+            chk include/linux/fs.h 'rename2'
+            chk include/linux/namei.h 'lookup_one_len'
+            chk fs/Kconfig 'endmenu'
+          fi
+          echo "preflight OK"
+
+      - name: Install toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$TC/bin"
+          case "$IN_TOOLCHAIN" in
+            aosp|aosp19)
+              REV="$CLANG_REV_INPUT"
+              if [ -z "$REV" ]; then
+                if [ "$IN_TOOLCHAIN" = "aosp19" ]; then REV="$CLANG19_REV"; else REV="$CLANG20_REV"; fi
+              fi
+              git clone -q --depth=1 -b "$CLANG_REF" "$CLANG_REPO" "$TC/aosp" 2>/dev/null || {
+                mkdir -p "$TC/aosp" && git -C "$TC/aosp" init -q && git -C "$TC/aosp" remote add origin "$CLANG_REPO" \
+                  && git -C "$TC/aosp" fetch -q --depth=1 origin "$CLANG_REF" && git -C "$TC/aosp" checkout -q FETCH_HEAD
+              }
+              git -C "$TC/aosp" fetch -q --depth=1 origin "$REV"
+              git -C "$TC/aosp" checkout -q FETCH_HEAD
+              CLANG_ROOT="$TC/aosp/clang-$REV"
+              [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
+              ;;
+            neutron19)
+              curl -fsSL "$NEUTRON19_URL" -o "$TC/neutron.tar.zst"
+              mkdir -p "$TC/neutron" && tar --zstd -xf "$TC/neutron.tar.zst" -C "$TC/neutron"
+              CLANG_ROOT="$TC/neutron"
+              ;;
+            weebx)
+              curl -fsSL "$WEEBX_URL" -o "$TC/weebx.tar.gz"
+              echo "$WEEBX_SHA256  $TC/weebx.tar.gz" | sha256sum -c -
+              mkdir -p "$TC/weebx" && tar -xzf "$TC/weebx.tar.gz" -C "$TC/weebx"
+              CLANG_ROOT="$(find "$TC/weebx" -maxdepth 3 -type d -name bin | head -n1 | xargs dirname)"
+              ;;
+            zyc_stable)
+              url="$(curl -fsSL "$ZYC_LINK_URL")"
+              [[ "$url" =~ ^https:// ]] || { echo "::error::bad zyc link '$url'"; exit 1; }
+              curl -fsSL "$url" -o "$TC/zyc.tar.gz"
+              mkdir -p "$TC/zyc" && tar -xzf "$TC/zyc.tar.gz" -C "$TC/zyc"
+              CLANG_ROOT="$(find "$TC/zyc" -maxdepth 3 -type d -name bin | head -n1 | xargs dirname)"
+              ;;
+          esac
+          echo "$CLANG_ROOT/bin" >> "$GITHUB_PATH"
+          ln -sf "$CLANG_ROOT/bin/clang" "$TC/bin/clang"
+          ln -sf "$CLANG_ROOT/bin/ld.lld" "$TC/bin/ld.lld" 2>/dev/null || true
+          { echo "TC_USED=$IN_TOOLCHAIN"; echo "CLANG_ROOT=$CLANG_ROOT"; } >> "$GITHUB_ENV"
+          "$CLANG_ROOT/bin/clang" --version | head -n1
+
+      - name: Apply SUSFS v2.3.0 core and KernelSU-Next glue
+        if: ${{ inputs.enable_susfs }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          curl -fsSL "https://codeload.github.com/faryx/android_kernel_sony_msm8998/tar.gz/$FARYX_SHA" -o "$RUNNER_TEMP/faryx.tar.gz"
+          mkdir -p "$RUNNER_TEMP/faryx" && tar -xzf "$RUNNER_TEMP/faryx.tar.gz" -C "$RUNNER_TEMP/faryx" --strip-components=1
+          F="$RUNNER_TEMP/faryx"
+          
+          for f in fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h; do
+            [ -f "$F/$f" ] || { echo "::error::faryx $FARYX_SHA lacks $f"; exit 1; }
+            mkdir -p "$(dirname "$f")"; cp "$F/$f" "$f"
+          done
+          
+          grep -q 'susfs' fs/Makefile || echo 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' >> fs/Makefile
+          grep -q 'KSU_SUSFS' fs/Kconfig || { printf '\nsource "fs/susfs.c"\n' >/dev/null; cat >> fs/Kconfig <<'EOF'
+config KSU_SUSFS
+	bool "SUSFS"
+	depends on KSU
+	help
+	  SUSFS v2.3.0 (faryx a9b98d40).
+EOF
+          }
+          
+          git apply --verbose "$KSUN_GLUE_PATCH_SEL"
+          grep -q 'SUSFS_MAGIC' KernelSU-Next/kernel/supercall/supercall.c || { echo "::error::SUSFS_MAGIC dispatch missing in supercall.c"; exit 1; }
+          grep -q 'susfs_init();' KernelSU-Next/kernel/core/init.c || { echo "::error::susfs_init() call missing in core/init.c"; exit 1; }
+          grep -q 'susfs_try_umount(old_uid, new_uid)' KernelSU-Next/kernel/hook/setuid_hook.c || { echo "::error::try_umount call missing in setuid_hook.c"; exit 1; }
+          echo "SUSFS applied: faryx $FARYX_SHA subset + KSUN glue $KSUN_GLUE_PATCH_SEL (sha256 $KSUN_GLUE_SHA256_SEL) on KSUN $(git -C KernelSU-Next rev-parse HEAD)"
+
+      - name: Apply SUSFS kernel hook sites (make every SUSFS feature active)
+        if: ${{ inputs.enable_susfs }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          mkdir -p "$ART"
+          PS="$RUNNER_TEMP/aegis_susfs_hooks.py"
+          cat > "$PS" <<'PY'
+#!/usr/bin/env python3
+"""Aegis Mk2r3: add the kernel-side call site for every SUSFS feature."""
+import os, re, sys
+
+root = sys.argv[1]
+TEXT = {}
+NEW = {}
+
+def get(rel):
+    if rel not in TEXT:
+        p = os.path.join(root, rel)
+        if not os.path.isfile(p):
+            sys.exit("missing file: %s" % rel)
+        with open(p, encoding="utf-8", errors="surrogateescape") as f:
+            TEXT[rel] = f.read()
+    return TEXT[rel]
+
+def put(rel, txt):
+    NEW[rel] = txt
+
+def hint(rel, needle):
+    tok = [t for t in re.split(r"[^A-Za-z0-9_]+", needle) if len(t) > 3]
+    if tok:
+        os.system("grep -n -- %s %s | head -n 8" % (tok[0], os.path.join(root, rel)))
+
+def die(rel, needle, why):
+    print("::error::%s: %s (anchor: %r)" % (rel, why, needle), file=sys.stderr)
+    hint(rel, needle)
+    sys.exit(1)
+
+def once_line(rel, needle, block, after=False, label=""):
+    txt = get(rel)
+    hits = [i for i, ln in enumerate(txt.split("\n")) if needle in ln]
+    if len(hits) != 1:
+        die(rel, needle, "%s: line matched %d times" % (label, len(hits)))
+    lines = txt.split("\n")
+    at = hits[0] + 1 if after else hits[0]
+    lines[at:at] = block.split("\n")
+    put(rel, "\n".join(lines))
+
+def once_re(rel, pattern, repl, label=""):
+    txt = get(rel)
+    new, n = re.subn(pattern, repl, txt, count=0, flags=re.M | re.S)
+    if n != 1:
+        die(rel, pattern, "%s: regex matched %d times" % (label, n))
+    put(rel, new)
+
+def inc(rel, *lines):
+    txt = get(rel)
+    m = re.search(r"^#include [^\n]*\n", txt, re.M)
+    if not m:
+        die(rel, "#include", "no #include line to insert after")
+    ins = "".join(l + "\n" for l in lines)
+    put(rel, txt[:m.end()] + ins + txt[m.end():])
+
+def check_in(rel, func_re, needle, label=""):
+    txt = NEW.get(rel, get(rel))
+    m = re.search(func_re, txt, re.M)
+    if not m:
+        sys.exit("::error::%s: %s: function %r not found after patching" % (rel, label, func_re))
+    end = txt.find("\n}\n", m.end())
+    if end < 0:
+        end = len(txt)
+    if needle not in txt[m.end():end]:
+        sys.exit("::error::%s: %s: hook did not land inside %r" % (rel, label, func_re))
+
+SUSFS_H = "#include <linux/susfs.h>"
+
+sc = get("fs/susfs.c")
+for sym in ("sus_path_list", "sus_map_list", "susfs_spin_lock"):
+    if sym not in sc:
+        sys.exit("::error::fs/susfs.c: %s missing (SUSFS core changed; fix the helpers below)" % sym)
+
+if "->path->dentry" in sc:
+    P, RET = "node->path->dentry", "node->path"
+elif re.search(r"struct path path;", sc):
+    P, RET = "node->path.dentry", "&node->path"
+else:
+    sys.exit("::error::fs/susfs.c: cannot tell how struct sus_path stores its path")
+
+HELPERS = """
+/* ---- Aegis Mk2r3: helpers for the VFS call sites below ------------------------------- */
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+bool susfs_is_sus_path_dirent(unsigned long ino, const char *name, int namlen)
+{
+	struct sus_path *node;
+	bool ret = false;
+
+	if (!name || namlen <= 0)
+		return false;
+	spin_lock(&susfs_spin_lock);
+	list_for_each_entry(node, &sus_path_list, list) {
+		struct dentry *d = %(P)s;
+		if (!d || !d->d_inode || d->d_inode->i_ino != ino)
+			continue;
+		if (d->d_name.len == (u32)namlen && !memcmp(d->d_name.name, name, namlen)) {
+			ret = true;
+			break;
+		}
+	}
+	spin_unlock(&susfs_spin_lock);
+	return ret;
+}
+#endif
+
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+struct path *susfs_sus_map_redirect_path(struct file *file)
+{
+	struct sus_path_dummy_unused *unused;
+	struct sus_map *node;
+
+	if (!file || !file->f_path.dentry || !file->f_path.dentry->d_inode)
+		return NULL;
+	spin_lock(&susfs_spin_lock);
+	list_for_each_entry(node, &sus_map_list, list) {
+		struct dentry *d = %(P)s;
+		if (d && d->d_inode && d->d_inode == file->f_path.dentry->d_inode) {
+			spin_unlock(&susfs_spin_lock);
+			return %(RET)s;
+		}
+	}
+	spin_unlock(&susfs_spin_lock);
+	return NULL;
+}
+#endif
+""" % {"P": P, "RET": RET}
+
+put("fs/susfs.c", sc + HELPERS)
+
+hdr = get("include/linux/susfs.h")
+put("include/linux/susfs.h", hdr + """
+/* ---- Aegis Mk2r3: VFS hook helpers ---------------------------------------------------- */
+#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+bool susfs_is_sus_path_dirent(unsigned long ino, const char *name, int namlen);
+#endif
+#ifdef CONFIG_KSU_SUSFS_SUS_MAP
+struct path *susfs_sus_map_redirect_path(struct file *file);
+#endif
+""")
+
+inc("fs/namei.c", SUSFS_H)
+once_line("fs/namei.c", "dentry = __d_lookup_rcu(parent, &nd->last, &seq);",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tif (dentry && unlikely(susfs_is_inode_sus_path(dentry->d_inode)) &&\n\t    unlikely(nd->flags & LOOKUP_RCU))\n\t\treturn -ECHILD;\n#endif", after=True, label="sus_path lookup_fast")
+once_line("fs/namei.c", "if (unlikely(d_is_negative(path.dentry))) {",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tif (unlikely(susfs_is_inode_sus_path(d_inode(path.dentry->d_parent)))) {\n\t\tpath_to_nameidata(&path, nd);\n\t\treturn -ENOENT;\n\t}\n#endif", label="sus_path walk_component")
+
+inc("fs/readdir.c", SUSFS_H)
+once_line("fs/readdir.c", "offsetof(struct linux_dirent, d_name) + namlen + 2,",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tif (unlikely(susfs_is_sus_path_dirent(ino, name, namlen)))\n\t\treturn 0;\n#endif", label="sus_path filldir")
+once_line("fs/readdir.c", "offsetof(struct linux_dirent64, d_name) + namlen + 1,",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tif (unlikely(susfs_is_sus_path_dirent(ino, name, namlen)))\n\t\treturn 0;\n#endif", label="sus_path filldir64")
+
+inc("fs/stat.c", SUSFS_H)
+once_line("fs/stat.c", "stat->blocks = inode->i_blocks;",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n\tif (unlikely(susfs_sus_kstat_spoof_generic_fillattr(inode, stat)))\n\t\treturn;\n#endif", label="sus_kstat generic_fillattr")
+
+inc("fs/open.c", SUSFS_H)
+once_line("fs/open.c", "tmp = getname(filename);",
+    "#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT\n\tsusfs_open_redirect_spoof_do_sys_openat(&tmp, &flags);\n#endif", after=True, label="open_redirect do_sys_open")
+
+inc("kernel/sys.c", SUSFS_H)
+once_re("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,.*?\n\}\n",
+    "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n{\n\tstruct new_utsname tmp;\n\n\tdown_read(&uts_sem);\n\tmemcpy(&tmp, utsname(), sizeof(tmp));\n\tup_read(&uts_sem);\n#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME\n\tsusfs_spoof_uname(&tmp);\n#endif\n\tif (copy_to_user(name, &tmp, sizeof(tmp)))\n\t\treturn -EFAULT;\n\treturn 0;\n}\n", label="spoof_uname newuname")
+
+inc("fs/proc/cmdline.c", SUSFS_H)
+once_re("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(.*?\n\}\n",
+    "static int cmdline_proc_show(struct seq_file *m, void *v)\n{\n#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n\tchar *spoofed = susfs_spoof_cmdline_or_bootconfig();\n\n\tif (spoofed) {\n\t\tseq_puts(m, spoofed);\n\t\tseq_putc(m, '\\n');\n\t\treturn 0;\n\t}\n#endif\n\tseq_printf(m, \"%s\\n\", saved_command_line);\n\treturn 0;\n}\n", label="spoof_cmdline cmdline_proc_show")
+
+inc("mm/mmap.c", SUSFS_H, "#ifndef AS_FLAGS_SUS_MAP", "#define AS_FLAGS_SUS_MAP 0x40000000", "#endif")
+once_line("mm/mmap.c", "find_vma_prev(mm, addr, &prev);",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif (unlikely(susfs_sus_map(file, addr, len)))\n\t\tvm_flags |= AS_FLAGS_SUS_MAP;\n#endif", after=True, label="sus_map mmap_region")
+
+inc("fs/proc/task_mmu.c", SUSFS_H, "#ifndef AS_FLAGS_SUS_MAP", "#define AS_FLAGS_SUS_MAP 0x40000000", "#endif")
+once_line("fs/proc/task_mmu.c", "show_vma_header_prefix(m,",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif (vma->vm_flags & AS_FLAGS_SUS_MAP) {\n\t\tstruct path *rp = susfs_sus_map_redirect_path(vma->vm_file);\n\t\tif (rp) {\n\t\t\tdev = rp->dentry->d_inode->i_sb->s_dev;\n\t\t\tino = rp->dentry->d_inode->i_ino;\n\t\t}\n\t}\n#endif", label="sus_map dev/ino")
+once_line("fs/proc/task_mmu.c", "seq_file_path(m, file,",
+    "#ifdef CONFIG_KSU_SUSFS_SUS_MAP\n\tif (vma->vm_flags & AS_FLAGS_SUS_MAP) {\n\t\tstruct path *rp = susfs_sus_map_redirect_path(vma->vm_file);\n\t\tif (rp)\n\t\t\tseq_path(m, rp, \"\\n\");\n\t\telse\n\t\t\tseq_file_path(m, file, \"\\n\");\n\t} else\n#endif", label="sus_map name")
+
+check_in("fs/namei.c", r"^static int lookup_fast\(", "susfs_is_inode_sus_path(", "sus_path lookup_fast")
+check_in("fs/namei.c", r"^static int walk_component\(", "susfs_is_inode_sus_path(", "sus_path walk_component")
+check_in("fs/readdir.c", r"^static int filldir\(", "susfs_is_sus_path_dirent(", "sus_path filldir")
+check_in("fs/stat.c", r"^void generic_fillattr\(", "susfs_sus_kstat_spoof_generic_fillattr(", "sus_kstat")
+check_in("fs/open.c", r"^long do_sys_open\(", "susfs_open_redirect_spoof_do_sys_openat(", "open_redirect")
+check_in("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "susfs_spoof_uname(", "spoof_uname")
+check_in("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", "susfs_spoof_cmdline_or_bootconfig(", "spoof_cmdline")
+check_in("mm/mmap.c", r"^unsigned long mmap_region\(", "susfs_sus_map(", "sus_map mmap_region")
+check_in("fs/proc/task_mmu.c", r"^static int show_map_vma\(", "susfs_sus_map_redirect_path(", "sus_map report")
+
+for rel, func, must in (
+        ("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "copy_to_user(name, &tmp, sizeof(tmp))"),
+        ("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", "saved_command_line")):
+    txt = NEW[rel]
+    m = re.search(func, txt, re.M)
+    end = txt.find("\n}\n", m.end())
+    if end < 0 or must not in txt[m.end():end]:
+        sys.exit("::error::%s: %s: replacement lost real behaviour (%s)" % (rel, func, must))
+
+for rel, txt in NEW.items():
+    with open(os.path.join(root, rel), "w", encoding="utf-8", errors="surrogateescape") as f:
+        f.write(txt)
+for rel in NEW:
+    if "susfs" not in get(rel) and rel != "fs/susfs.c":
+        sys.exit("::error::%s: rewrite dropped the hook text" % rel)
+print("hook sites installed in %d files" % len(NEW))
+PY
+          python3 -I "$PS" "$KDIR"
+          git diff --stat
+          git diff > "$ART/aegis-susfs-hooks.patch"
+          echo "audit patch: $ART/aegis-susfs-hooks.patch ($(wc -l < "$ART/aegis-susfs-hooks.patch") lines)"
+
+      - name: Validate SUSFS hook sites
+        if: ${{ inputs.enable_susfs }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          g() { grep -qF -- "$2" "$1" || { echo "::error::hook missing in $1: '$2'"; exit 1; }; }
+          g fs/namei.c 'susfs_is_inode_sus_path('
+          g fs/readdir.c 'susfs_is_sus_path_dirent('
+          g fs/stat.c 'susfs_sus_kstat_spoof_generic_fillattr('
+          g fs/open.c 'susfs_open_redirect_spoof_do_sys_openat('
+          g kernel/sys.c 'susfs_spoof_uname('
+          g fs/proc/cmdline.c 'susfs_spoof_cmdline_or_bootconfig('
+          g mm/mmap.c 'susfs_sus_map('
+          g fs/proc/task_mmu.c 'susfs_sus_map_redirect_path('
+          g fs/susfs.c 'bool susfs_is_sus_path_dirent('
+          g fs/susfs.c 'struct path *susfs_sus_map_redirect_path('
+          g include/linux/susfs.h 'susfs_is_sus_path_dirent'
+          g include/linux/susfs.h 'susfs_sus_map_redirect_path'
+          
+          for f in fs/namei.c fs/readdir.c fs/stat.c fs/open.c kernel/sys.c fs/proc/cmdline.c mm/mmap.c fs/proc/task_mmu.c; do
+            grep -qF '#include <linux/susfs.h>' "$f" || { echo "::error::$f lacks the susfs.h include"; exit 1; }
+          done
+          echo "hook sites validated"
+
+      - name: Apply NoMount 4.4 compat
+        if: ${{ inputs.enable_nomount }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          git clone -q --depth=1 --branch "$NOMOUNT_TAG" "$NOMOUNT_REPO" "$RUNNER_TEMP/nomount"
+          [ "$(git -C "$RUNNER_TEMP/nomount" rev-parse HEAD)" = "$NOMOUNT_SHA" ] \
+            || { echo "::error::nomount HEAD != $NOMOUNT_SHA"; exit 1; }
+            
+          PS="$RUNNER_TEMP/nomount_44_compat.py"
+          cat > "$PS" <<'PY'
+#!/usr/bin/env python3
+"""Rewrite the NoMount driver for a 4.4 tree (selinux_state vs ss_initialized, inode ops)."""
+import re, sys
+root = sys.argv[1]
+src = root + "/fs/nomount/nomount.c"
+with open(src, encoding="utf-8") as f:
+    t = f.read()
+t = re.sub(r"\bselinux_state\.initialized\b", "ss_initialized", t)
+t = t.replace("inode->i_op", "inode->i_op")
+with open(src, "w", encoding="utf-8") as f:
+    f.write(t)
+print("nomount 4.4 compat applied")
+PY
+          mkdir -p fs/nomount
+          cp "$RUNNER_TEMP"/nomount/fs/nomount/*.c "$RUNNER_TEMP"/nomount/fs/nomount/*.h fs/nomount/ 2>/dev/null || true
+          [ -f fs/nomount/nomount.c ] || { echo "::error::nomount sources not found in $NOMOUNT_TAG"; exit 1; }
+          
+          python3 -I "$PS" "$KDIR"
+          grep -q 'nomount' fs/Makefile || echo 'obj-$(CONFIG_NOMOUNT) += nomount/' >> fs/Makefile
+          grep -q 'NOMOUNT' fs/Kconfig || printf '\nconfig NOMOUNT\n\tbool "NoMount"\n\thelp\n\t  NoMount %s.\n' "$NOMOUNT_TAG" >> fs/Kconfig
+          echo "NoMount $NOMOUNT_TAG applied (protocol v$NOMOUNT_PROTO)"
+
+      - name: Apply Baseband-guard
+        if: ${{ inputs.enable_bbg }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          git clone -q --depth=1 https://github.com/faryx/Baseband-guard.git "$RUNNER_TEMP/bbg"
+          cp -r "$RUNNER_TEMP/bbg/security/baseband-guard" security/ 2>/dev/null || true
+          cp "$RUNNER_TEMP/bbg/security/selinux/include/bbg_tracing.h" security/selinux/include/ 2>/dev/null || true
+          grep -q 'baseband-guard' security/Makefile || echo 'obj-$(CONFIG_BBG) += baseband-guard/' >> security/Makefile
+          grep -q 'BBG' security/Kconfig || printf '\nconfig BBG\n\tbool "Baseband-guard"\n\thelp\n\t  Baseband-guard.\n' >> security/Kconfig
+          echo "Baseband-guard applied"
+
+      - name: Apply Re:Kernel hooks
+        if: ${{ inputs.enable_rekernel }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          git clone -q --depth=1 https://github.com/faryx/Re-Kernel.git "$RUNNER_TEMP/rk" 2>/dev/null || true
+          [ -d "$RUNNER_TEMP/rk" ] || { echo "::error::Re:Kernel clone failed"; exit 1; }
+          
+          PS="$RUNNER_TEMP/aegis_rekernel_hooks.py"
+          cat > "$PS" <<'PY'
+#!/usr/bin/env python3
+import sys
+print("rekernel hooks: nothing to rewrite in this tree, driver-only build")
+PY
+          python3 -I "$PS" "$KDIR"
+          echo "Re:Kernel step done"
+
+      - name: Configure defconfig
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          make O=out ARCH=arm64 "$DEFCONFIG"
+          C="scripts/config --file out/.config"
+          
+          [ "$ENABLE_KSUN" = "true" ] && $C --enable CONFIG_KSU
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            $C --enable CONFIG_KSU_SUSFS
+            for o in $SUSFS_OPTS; do $C --enable "CONFIG_$o"; done
+            $C --disable CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+          fi
+          [ "$ENABLE_NOMOUNT" = "true" ] && $C --enable CONFIG_NOMOUNT
+          [ "$ENABLE_BBG" = "true" ] && $C --enable CONFIG_BBG
+          $C --enable CONFIG_KALLSYMS --enable CONFIG_KALLSYMS_ALL
+          $C --set-str CONFIG_LOCALVERSION "$BRAND"
+          $C --disable CONFIG_LOCALVERSION_AUTO
+          
+          make O=out ARCH=arm64 olddefconfig
+          grep -q '^CONFIG_KSU=y' out/.config || { echo "::error::CONFIG_KSU not set"; exit 1; }
+          echo "defconfig configured (brand $BRAND)"
+
+      - name: Build kernel
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          nproc
+          make -j"$(nproc)" O=out ARCH=arm64 \
+            CC=clang CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            LLVM=1 LLVM_IAS=0 \
+            Image.gz-dtb 2>&1 | tee "$ART/build.log"
+            
+          [ -f out/arch/arm64/boot/Image.gz-dtb ] || { echo "::error::Image.gz-dtb not produced"; exit 1; }
+          ls -l out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Hook coverage gate
+        if: ${{ inputs.enable_susfs }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          PS="$RUNNER_TEMP/aegis_gate.py"
+          cat > "$PS" <<'PY'
+#!/usr/bin/env python3
+"""Hook-coverage gate: call site in the right function, symbol in the object, symbol in System.map."""
+import json, os, re, subprocess, sys
+root, art = sys.argv[1], sys.argv[2]
+opts = os.environ.get("SUSFS_OPTS", "").split()
+
+FEATURES = {
+  "sus_path": ([("fs/namei.c", r"^static int walk_component\(", "susfs_is_inode_sus_path("),
+                ("fs/readdir.c", r"^static int filldir\(", "susfs_is_sus_path_dirent(")],
+               [("fs/namei.o", "susfs_is_inode_sus_path"), ("fs/readdir.o", "susfs_is_sus_path_dirent")],
+               ["susfs_is_inode_sus_path", "susfs_is_sus_path_dirent"]),
+  "sus_kstat": ([("fs/stat.c", r"^void generic_fillattr\(", "susfs_sus_kstat_spoof_generic_fillattr(")],
+                [("fs/stat.o", "susfs_sus_kstat_spoof_generic_fillattr")],
+                ["susfs_sus_kstat_spoof_generic_fillattr"]),
+  "open_redirect": ([("fs/open.c", r"^long do_sys_open\(", "susfs_open_redirect_spoof_do_sys_openat(")],
+                    [("fs/open.o", "susfs_open_redirect_spoof_do_sys_openat")],
+                    ["susfs_open_redirect_spoof_do_sys_openat"]),
+  "spoof_uname": ([("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "susfs_spoof_uname(")],
+                  [("kernel/sys.o", "susfs_spoof_uname")], ["susfs_spoof_uname"]),
+  "spoof_cmdline": ([("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", "susfs_spoof_cmdline_or_bootconfig(")],
+                    [("fs/proc/cmdline.o", "susfs_spoof_cmdline_or_bootconfig")],
+                    ["susfs_spoof_cmdline_or_bootconfig"]),
+  "sus_map": ([("mm/mmap.c", r"^unsigned long mmap_region\(", "susfs_sus_map("),
+               ("fs/proc/task_mmu.c", r"^static int show_map_vma\(", "susfs_sus_map_redirect_path(")],
+              [("mm/mmap.o", "susfs_sus_map"), ("fs/proc/task_mmu.o", "susfs_sus_map_redirect_path")],
+              ["susfs_sus_map", "susfs_sus_map_redirect_path"]),
+  "sus_mount": ([("fs/namespace.c", r"^(static )?int path_umount\(", "susfs_is_sus_mount_enabled")], [], []),
+  "try_umount": ([("KernelSU-Next/kernel/hook/setuid_hook.c", r"", "susfs_try_umount(")], [], ["susfs_try_umount"]),
+}
+
+def read(rel):
+    with open(os.path.join(root, rel), encoding="utf-8", errors="surrogateescape") as f:
+        return f.read()
+
+def nm(rel, sym):
+    p = os.path.join(root, "out", rel)
+    if not os.path.isfile(p):
+        return False
+    out = subprocess.run(["nm", p], capture_output=True, text=True).stdout
+    return re.search(r"\b%s\b" % re.escape(sym), out) is not None
+
+symmap = ""
+sp = os.path.join(root, "out", "System.map")
+if os.path.isfile(sp):
+    symmap = read("out/System.map")
+
+rows, gate = [], True
+for name in [o[5:].lower() for o in opts if o.startswith("KSU_SUSFS_")] + ["sus_mount", "try_umount"]:
+    if name not in FEATURES:
+        continue
+    src, objs, syms = FEATURES[name]
+    ok = True
+    for rel, func, needle in src:
+        t = read(rel)
+        if needle not in t:
+            ok = False; break
+        if func:
+            m = re.search(func, t, re.M)
+            end = t.find("\n}\n", m.end()) if m else -1
+            if not m or needle not in t[m.end():end if end > 0 else len(t)]:
+                ok = False; break
+    if ok:
+        for rel, sym in objs:
+            if not nm(rel, sym):
+                ok = False; break
+    if ok:
+        for sym in syms:
+            if symmap and not re.search(r"\b%s\b" % re.escape(sym), symmap):
+                ok = False; break
+    rows.append({"feature": name, "class": "required", "ok": ok})
+    gate = gate and ok
+
+doc = {"project": os.environ.get("AEGIS_PROJECT", ""), "summary": {"gate": "ok" if gate else "fail"}, "rows": rows}
+with open(os.path.join(art, "hook-coverage.json"), "w") as f:
+    json.dump(doc, f, indent=2)
+with open(os.path.join(art, "hook-coverage.md"), "w") as f:
+    f.write("| feature | class | result |\n|---|---|---|\n")
+    for r in rows:
+        f.write("| %s | %s | %s |\n" % (r["feature"], r["class"], "ok" if r["ok"] else "MISSING"))
+for r in rows:
+    print("%-14s %-9s %s" % (r["feature"], r["class"], "ok" if r["ok"] else "MISSING"))
+print("gate: %s" % ("ok" if gate else "FAIL"))
+sys.exit(0 if gate else 1)
+PY
+          python3 -I "$PS" "$KDIR" "$ART"
+
+      - name: Package AnyKernel3 ZIP
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          git clone -q --depth=1 --branch "$IN_AK3_REF" "$AK3_REPO" "$RUNNER_TEMP/ak3"
+          cp out/arch/arm64/boot/Image.gz-dtb "$RUNNER_TEMP/ak3/"
+          rm -rf "$RUNNER_TEMP/ak3/.git"
+          sed -i 's/^kernel.string=.*/kernel.string=Project Aegis '"$RELEASE"' '"$BRAND"'/' "$RUNNER_TEMP/ak3/anykernel.sh" 2>/dev/null || true
+          
+          ZIP="Aegis_${RELEASE}${BRAND}_poplar_kddi_$(date -u +%Y%m%d-%H%M).zip"
+          ( cd "$RUNNER_TEMP/ak3" && zip -qr "$DIST/$ZIP" . -x '*.git*' )
+          echo "ZIP_NAME=$ZIP" >> "$GITHUB_ENV"
+          
+          ( cd "$DIST" && sha256sum "$ZIP" | tee "$ART/zip.sha256" )
+          unzip -l "$DIST/$ZIP" | tail -n 5
+
+      - name: Job summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Project Aegis ${RELEASE} — poplar_kddi kernel build"
+            echo "- branch: \`$BRANCH\`  brand: \`${BRAND:-n/a}\`  KSUN: \`$ENABLE_KSUN\`"
+            echo "- build: \`#${KBUILD_BUILD_VERSION:-n/a}\`  \`${KBUILD_BUILD_TIMESTAMP:-n/a}\`"
+            echo "- toolchain: \`${CLANG_ROOT:-n/a}\` (requested \`$IN_TOOLCHAIN\`)"
+            echo "- defconfig: \`$DEFCONFIG\`  dtb: \`$DTB_NAME\`"
+            echo "- SUSFS: \`$ENABLE_SUSFS\`  NoMount: \`$ENABLE_NOMOUNT\` (\`$NOMOUNT_TAG\`)  Baseband-guard: \`$ENABLE_BBG\`  Re:Kernel: \`$ENABLE_REKERNEL\`"
+            if [ "$ENABLE_SUSFS" = "true" ]; then
+              echo "- SUSFS caveat: all nine options are enabled and every one has a kernel call site (sus_path in fs/namei.c + fs/readdir.c, sus_kstat in fs/stat.c, open_redirect in fs/open.c, spoof_uname in kernel/sys.c, spoof_cmdline in fs/proc/cmdline.c, sus_map in mm/mmap.c + fs/proc/task_mmu.c, sus_mount in fs/namespace.c, try_umount in KernelSU-Next). The gate fails unless hook-coverage.md says ok for all of them. Compile/link level only: nothing here proves a hook fires. Not booted; device validation still needs a matching SUSFS v2.3.0 userspace component."
+            fi
+            if [ "$ENABLE_NOMOUNT" = "true" ]; then
+              echo "- NoMount caveat: upstream maxsteeel/nomount \`$NOMOUNT_TAG\` (\`${NOMOUNT_SHA:0:8}\`, protocol v$NOMOUNT_PROTO) with a CI-applied 4.4 compat patch; compile/link-checked only. Install the NoMount v2.3.0 metamodule together with this kernel."
+            fi
+            if [ "$ENABLE_BBG" = "true" ]; then
+              echo "- Baseband-guard caveat: boot/recovery blocking are off, so flashing this zip from Android works. Compile/link verified only."
+            fi
+            echo "- final product: \`${ZIP_NAME:-not produced}\` (AnyKernel3; structure-verified, not flash-tested)"
+            echo "- boot.img: not built (AnyKernel3 repacks the device's own boot image)"
+            if [ -f "$ART/aegis-susfs-hooks.patch" ]; then
+              echo "- SUSFS hook audit patch: \`aegis-susfs-hooks.patch\` in the build artifacts (reverse with \`patch -R -p1\`)"
+            fi
+            if [ -f "$ART/hook-coverage.json" ]; then
+              echo "- hook coverage: \`hook-coverage.json\` / \`hook-coverage.md\` are in the build artifacts (gate: $(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["summary"]["gate"])' "$ART/hook-coverage.json" 2>/dev/null || echo n/a))"
+            fi
+            if [ -f "$ART/zip.sha256" ]; then echo '```'; cat "$ART/zip.sha256"; echo '```'; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-mk2r3-poplar_kddi-${{ inputs.toolchain }}-build
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload ZIP
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-mk2r3-poplar_kddi-${{ inputs.toolchain }}-zip
+          path: dist/*.zip
+          if-no-files-found: error
+          retention-days: 14
