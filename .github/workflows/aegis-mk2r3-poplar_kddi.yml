@@ -70,6 +70,13 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 #   (1) The guard now requires only the list variable; the helper picks its locking from the file (spin_lock pair on
 #       susfs_spin_lock if present, else rcu_read_lock/rcu_read_unlock with list_for_each_entry_rcu).
 #   (2) The list_head member name is read from struct sus_path instead of assuming `list`.
+# v.20261129-r3l — Hook step aborted on "fs/susfs.c: no struct sus_path definition found": the list exists, its
+#   element type is just not called sus_path. Changes:
+#   (1) The element type is discovered instead of assumed: the file is scanned for a struct that has both a
+#       list_head and a path/dentry member, preferring a name containing "sus_path"; the candidates are printed if
+#       none qualifies.
+#   (2) Locking is discovered from any DEFINE_SPINLOCK in the file (a "path" one first, then a "susfs" one), and
+#       only falls back to RCU when the file defines no spinlock at all.
 # ─────────────────────────────────────────────────────────────────────────────
 # WHAT THIS BUILDS
 #   arm64 Linux 4.4.302 for the Sony Xperia XZ1 SOV36 (poplar_kddi, msm8998), from the LineageOS 23.2 tree, with
@@ -609,10 +616,11 @@ jobs:
             sus_map         fs/proc/task_mmu.c show_map_vma() (line skipped, inode flag + SUSFS_IS_INODE_SUS_MAP)
 
           sus_map needs no mm/ hook in v2.3.0: susfs_add_sus_map() flags the inode and the macro from susfs_def.h
-          is the whole test.  Includes are inserted after the first #include line of each touched file, so no
-          include anchor can drift.  Two-phase: every anchor must match exactly once and every post-check must
-          hold before a byte is written; a failure prints a grep -n hint.  A tree that already carries the call
-          sites is refused.
+          is the whole test.  The readdir helper is the only code that has to look inside the core: its element
+          type, list member, dentry accessor and locking are all discovered from fs/susfs.c rather than assumed.
+          Includes are inserted after the first #include line of each touched file, so no include anchor can
+          drift.  Two-phase: every anchor must match exactly once and every post-check must hold before a byte is
+          written; a failure prints a grep -n hint.  A tree that already carries the call sites is refused.
 
           Usage: aegis_susfs_hooks.py <kernel-tree>
           """
@@ -729,13 +737,26 @@ jobs:
           sc = get("fs/susfs.c")
           if "sus_path_list" not in sc:
               sys.exit("::error::fs/susfs.c: sus_path_list missing (SUSFS core changed; fix the helper below)")
-          m = re.search(r"struct sus_path \{(.*?)\n\};", sc, re.S)
-          if not m:
-              sys.exit("::error::fs/susfs.c: no struct sus_path definition found")
-          body = m.group(1)
+
+          # Element type: any struct carrying both a list_head and a path/dentry member, sus_path names first.
+          cands = []
+          for m in re.finditer(r"struct (\w+) \{(.*?)\n\};", sc, re.S):
+              b = m.group(2)
+              if "struct list_head" not in b:
+                  continue
+              if "struct path" not in b and "struct dentry" not in b:
+                  continue
+              cands.append((m.group(1), b))
+          if not cands:
+              sys.exit("::error::fs/susfs.c: no struct with a list_head and a path/dentry member; structs are: %s"
+                       % ", ".join(sorted(set(re.findall(r"^struct (\w+) \{", sc, re.M)))))
+          cands.sort(key=lambda c: (0 if "sus_path" in c[0] else 1 if "path" in c[0] else 2, len(c[1])))
+          etype, body = cands[0]
+          print("readdir helper: element type struct %s" % etype)
+
           lm = re.search(r"struct list_head\s*(\w+);", body)
           if not lm:
-              sys.exit("::error::fs/susfs.c: no list_head member in struct sus_path:\n%s" % body)
+              sys.exit("::error::fs/susfs.c: no list_head member in struct %s:\n%s" % (etype, body))
           member = lm.group(1)
           pm = re.search(r"struct path\s*(\*?)\s*(\w+);", body)
           if pm:
@@ -743,22 +764,28 @@ jobs:
           else:
               pm = re.search(r"struct dentry\s*(\*?)\s*(\w+);", body)
               if not pm:
-                  sys.exit("::error::fs/susfs.c: cannot find a path/dentry member in struct sus_path:\n%s" % body)
+                  sys.exit("::error::fs/susfs.c: no path/dentry member in struct %s:\n%s" % (etype, body))
               acc = "node->%s" % pm.group(2)
-          # Locking follows the core: spinlock if it has one, otherwise the RCU discipline it must already use.
-          if "susfs_spin_lock" in sc:
-              lock_in, lock_out = "spin_lock(&susfs_spin_lock);", "spin_unlock(&susfs_spin_lock);"
+
+          # Locking: whichever spinlock the core defines for this list, else the RCU discipline it must already use.
+          locks = re.findall(r"DEFINE_SPINLOCK\((\w+)\)", sc)
+          lock = (next((n for n in locks if "path" in n), None)
+                  or next((n for n in locks if "susfs" in n), None)
+                  or (locks[0] if locks else None))
+          if lock:
+              lock_in, lock_out = "spin_lock(&%s);" % lock, "spin_unlock(&%s);" % lock
               iterate = "list_for_each_entry(node, &sus_path_list, %s)" % member
           else:
               lock_in, lock_out = "rcu_read_lock();", "rcu_read_unlock();"
               iterate = "list_for_each_entry_rcu(node, &sus_path_list, %s)" % member
+          print("readdir helper: locking %s, list member %r" % (lock or "rcu", member))
 
           put("fs/susfs.c", sc + """
           /* ---- Aegis Mk2r3: readdir() has (ino, name) only, so match a sus_path entry on (ino, basename) ------ */
           #ifdef CONFIG_KSU_SUSFS_SUS_PATH
           int susfs_is_sus_path_dirent(unsigned long ino, const char *name, int namlen)
           {
-          	struct sus_path *node;
+          	struct %(etype)s *node;
           	int ret = 0;
 
           	if (!name || namlen <= 0)
@@ -777,7 +804,7 @@ jobs:
           	return ret;
           }
           #endif
-          """ % {"lock_in": lock_in, "lock_out": lock_out, "iterate": iterate, "acc": acc})
+          """ % {"etype": etype, "lock_in": lock_in, "lock_out": lock_out, "iterate": iterate, "acc": acc})
 
           hdr = get("include/linux/susfs.h")
           put("include/linux/susfs.h", hdr + """
