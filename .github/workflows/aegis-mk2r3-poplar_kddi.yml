@@ -373,19 +373,19 @@ jobs:
               grep -qF -- "${probe#*:}" "${probe%%:*}" \
                 || { echo "::error::SUSFS hook probe missing in ${probe%%:*}: '${probe#*:}'"; exit 1; }
             done <<'PROBES'
-fs/namei.c:__d_lookup_rcu(parent, &nd->last, &seq)
-fs/namei.c:d_is_negative(path.dentry)
-fs/readdir.c:offsetof(struct linux_dirent, d_name) + namlen + 2,
-fs/readdir.c:offsetof(struct linux_dirent64, d_name) + namlen + 1,
-fs/stat.c:stat->blocks = inode->i_blocks;
-fs/open.c:tmp = getname(filename);
-kernel/sys.c:SYSCALL_DEFINE1(newuname,
-fs/proc/cmdline.c:cmdline_proc_show(struct seq_file
-mm/mmap.c:find_vma_prev(mm, addr, &prev);
-fs/proc/task_mmu.c:show_vma_header_prefix(m,
-fs/proc/task_mmu.c:seq_file_path(m, file,
-fs/fs-writeback.c:__writeback_single_inode
-PROBES
+          fs/namei.c:__d_lookup_rcu(parent, &nd->last, &seq)
+          fs/namei.c:d_is_negative(path.dentry)
+          fs/readdir.c:offsetof(struct linux_dirent, d_name) + namlen + 2,
+          fs/readdir.c:offsetof(struct linux_dirent64, d_name) + namlen + 1,
+          fs/stat.c:stat->blocks = inode->i_blocks;
+          fs/open.c:tmp = getname(filename);
+          kernel/sys.c:SYSCALL_DEFINE1(newuname,
+          fs/proc/cmdline.c:cmdline_proc_show(struct seq_file
+          mm/mmap.c:find_vma_prev(mm, addr, &prev);
+          fs/proc/task_mmu.c:show_vma_header_prefix(m,
+          fs/proc/task_mmu.c:seq_file_path(m, file,
+          fs/fs-writeback.c:__writeback_single_inode
+          PROBES
           fi
 
           # GKI/kprobe-only symbols must not be set for this 4.4 kernel.
@@ -483,12 +483,12 @@ PROBES
           grep -q 'susfs' fs/Makefile || echo 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' >> fs/Makefile
           grep -q 'KSU_SUSFS' fs/Kconfig || { printf '\nsource "fs/susfs.c"\n' >/dev/null; cat >> fs/Kconfig <<'EOF'
 
-config KSU_SUSFS
-	bool "SUSFS"
-	depends on KSU
-	help
-	  SUSFS v2.3.0 (faryx a9b98d40).
-EOF
+          config KSU_SUSFS
+          	bool "SUSFS"
+          	depends on KSU
+          	help
+          	  SUSFS v2.3.0 (faryx a9b98d40).
+          EOF
           }
           git apply --verbose "$KSUN_GLUE_PATCH_SEL"
           grep -q 'SUSFS_MAGIC' KernelSU-Next/kernel/supercall/supercall.c || { echo "::error::SUSFS_MAGIC dispatch missing in supercall.c"; exit 1; }
@@ -616,65 +616,65 @@ EOF
               sys.exit("::error::fs/susfs.c: cannot tell how struct sus_path stores its path")
 
           HELPERS = """
-/* ---- Aegis Mk2r3: helpers for the VFS call sites below ------------------------------- */
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-/* readdir() has (ino, name) only; match the basename of a sus_path entry. */
-bool susfs_is_sus_path_dirent(unsigned long ino, const char *name, int namlen)
-{
-	struct sus_path *node;
-	bool ret = false;
+          /* ---- Aegis Mk2r3: helpers for the VFS call sites below ------------------------------- */
+          #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+          /* readdir() has (ino, name) only; match the basename of a sus_path entry. */
+          bool susfs_is_sus_path_dirent(unsigned long ino, const char *name, int namlen)
+          {
+          	struct sus_path *node;
+          	bool ret = false;
 
-	if (!name || namlen <= 0)
-		return false;
-	spin_lock(&susfs_spin_lock);
-	list_for_each_entry(node, &sus_path_list, list) {
-		struct dentry *d = %(P)s;
-		if (!d || !d->d_inode || d->d_inode->i_ino != ino)
-			continue;
-		if (d->d_name.len == (u32)namlen && !memcmp(d->d_name.name, name, namlen)) {
-			ret = true;
-			break;
-		}
-	}
-	spin_unlock(&susfs_spin_lock);
-	return ret;
-}
-#endif
+          	if (!name || namlen <= 0)
+          		return false;
+          	spin_lock(&susfs_spin_lock);
+          	list_for_each_entry(node, &sus_path_list, list) {
+          		struct dentry *d = %(P)s;
+          		if (!d || !d->d_inode || d->d_inode->i_ino != ino)
+          			continue;
+          		if (d->d_name.len == (u32)namlen && !memcmp(d->d_name.name, name, namlen)) {
+          			ret = true;
+          			break;
+          		}
+          	}
+          	spin_unlock(&susfs_spin_lock);
+          	return ret;
+          }
+          #endif
 
-#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-/* Return the decoy path registered for `file`, or NULL.  Entries outlive the lock. */
-struct path *susfs_sus_map_redirect_path(struct file *file)
-{
-	struct sus_path_dummy_unused *unused;
-	struct sus_map *node;
+          #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+          /* Return the decoy path registered for `file`, or NULL.  Entries outlive the lock. */
+          struct path *susfs_sus_map_redirect_path(struct file *file)
+          {
+          	struct sus_path_dummy_unused *unused;
+          	struct sus_map *node;
 
-	if (!file || !file->f_path.dentry || !file->f_path.dentry->d_inode)
-		return NULL;
-	spin_lock(&susfs_spin_lock);
-	list_for_each_entry(node, &sus_map_list, list) {
-		struct dentry *d = %(P)s;
-		if (d && d->d_inode && d->d_inode == file->f_path.dentry->d_inode) {
-			spin_unlock(&susfs_spin_lock);
-			return %(RET)s;
-		}
-	}
-	spin_unlock(&susfs_spin_lock);
-	return NULL;
-}
-#endif
-""" % {"P": P, "RET": RET}
+          	if (!file || !file->f_path.dentry || !file->f_path.dentry->d_inode)
+          		return NULL;
+          	spin_lock(&susfs_spin_lock);
+          	list_for_each_entry(node, &sus_map_list, list) {
+          		struct dentry *d = %(P)s;
+          		if (d && d->d_inode && d->d_inode == file->f_path.dentry->d_inode) {
+          			spin_unlock(&susfs_spin_lock);
+          			return %(RET)s;
+          		}
+          	}
+          	spin_unlock(&susfs_spin_lock);
+          	return NULL;
+          }
+          #endif
+          """ % {"P": P, "RET": RET}
           put("fs/susfs.c", sc + HELPERS)
 
           hdr = get("include/linux/susfs.h")
           put("include/linux/susfs.h", hdr + """
-/* ---- Aegis Mk2r3: VFS hook helpers ---------------------------------------------------- */
-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-bool susfs_is_sus_path_dirent(unsigned long ino, const char *name, int namlen);
-#endif
-#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-struct path *susfs_sus_map_redirect_path(struct file *file);
-#endif
-""")
+          /* ---- Aegis Mk2r3: VFS hook helpers ---------------------------------------------------- */
+          #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+          bool susfs_is_sus_path_dirent(unsigned long ino, const char *name, int namlen);
+          #endif
+          #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+          struct path *susfs_sus_map_redirect_path(struct file *file);
+          #endif
+          """)
 
           # ---------------------------------------------------------------- sus_path: fs/namei.c
           inc("fs/namei.c", SUSFS_H)
@@ -842,6 +842,7 @@ struct path *susfs_sus_map_redirect_path(struct file *file);
           g fs/stat.c 'susfs_sus_kstat_spoof_generic_fillattr('
           g fs/open.c 'susfs_open_redirect_spoof_do_sys_openat('
           g kernel/sys.c 'susfs_spoof_uname('
+          g fs/proc/cmdline.c 'susfs_spoof_uname('
           g fs/proc/cmdline.c 'susfs_spoof_cmdline_or_bootconfig('
           g mm/mmap.c 'susfs_sus_map('
           g fs/proc/task_mmu.c 'susfs_sus_map_redirect_path('
