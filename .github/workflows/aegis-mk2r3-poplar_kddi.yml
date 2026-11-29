@@ -2,21 +2,38 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 
 # ─────────────────────────────────────────────────────────────────────────────
 # VERSION HISTORY
+# v.20261129-r3b — Refactor of Mk2r3 (release label unchanged). Fixes the run that died in Preflight on
+#   "SUSFS hook probe missing in kernel/sys.c: 'copy_to_user(name, utsname(), sizeof *name)'". The tree carries
+#   newer backports: SYSCALL_DEFINE1(newuname) already has the 5.x body (local struct new_utsname tmp + copy from
+#   tmp), so the 4.4 body anchors cannot match. Changes:
+#   (1) New once_re() helper: a regex substitution that must replace exactly once, with the same diagnostics as
+#       once() (hint grep + anchor dump). Function *definition lines* are stable for a fixed symbol name, so they
+#       are the right anchor when the body is variant.
+#   (2) spoof_uname and spoof_cmdline are now whole-function regex replacements anchored on the definition line and
+#       running to the closing brace at column 0, instead of splices into the body. The replacement is
+#       byte-equivalent to the original when the hook is compiled out (local buffer + copy out, same errno, same
+#       return), so it is correct for both the 4.4 and the backported 5.x form.
+#   (3) Probes moved to the definition prefixes ('SYSCALL_DEFINE1(newuname,', 'cmdline_proc_show(struct seq_file')
+#       and the gate's in-function regex for spoof_cmdline follows.
+#   Note: the six earlier probes (namei x2, readdir x2, stat, open) passed in that run, so those anchors are
+#   confirmed against the tree. The three after sys.c (cmdline, mmap, task_mmu) were never reached and are still
+#   unverified: cmdline is covered by (2)/(3); mmap ('*populate = len;') and task_mmu ('dev_t dev = 0;') are
+#   unchanged and are the remaining risk.
+#   Still NOT built or run by the author. Compile/link evidence only, not booted.
 # v.20261129-r3a — Refactor of Mk2r3 (release label unchanged). Fixes the run that died in Preflight on
 #   "SUSFS hook anchor missing in fs/open.c: 'static long do_sys_open('": do_sys_open() is not declared
 #   'static long' in this tree, so every anchor that named a function *definition* was moved onto a literal
 #   from the function *body*, which is signature-agnostic. Changes:
-#   (1) Preflight probes are all body literals now (fs/open.c: 'tmp = getname(filename);', kernel/sys.c:
-#       'copy_to_user(name, utsname(), sizeof *name)', mm/mmap.c: '*populate = len;', the two readdir reclen
-#       offsetof() lines, fs/proc/cmdline.c: 'saved_command_line);', fs/stat.c: 'stat->blocks = inode->i_blocks;',
-#       fs/proc/task_mmu.c: 'dev_t dev = 0;'). No probe can break on a qualifier, attribute or parameter change.
+#   (1) Preflight probes are all body literals now (fs/open.c: 'tmp = getname(filename);', mm/mmap.c:
+#       '*populate = len;', the two readdir reclen offsetof() lines, fs/proc/cmdline.c: 'saved_command_line);',
+#       fs/stat.c: 'stat->blocks = inode->i_blocks;', fs/proc/task_mmu.c: 'dev_t dev = 0;').
 #   (2) open_redirect edit anchors on the getname()/IS_ERR pair instead of the definition line and no longer
 #       includes the following 'fd = get_unused_fd_flags(flags);' line. The gate's in-function regex for it
 #       starts at 'tmp = getname(filename);' too (the next column-0 brace is do_sys_open()'s own).
 #   (3) task_mmu.c prologue anchored on 'dev_t dev = 0;' (unique) instead of 'const char *name = NULL;', which
 #       also occurs in show_numa_map(); include anchor moved to <linux/seq_file.h> (mman.h is not guaranteed there).
-#   (4) Anchor failures now print a grep -n hint of the anchor's first token, per-file before/after byte counts,
-#       a post-write growth assertion, and a guard check that each inserted block sits under its own
+#   (4) Anchor failures print a grep -n hint of the anchor's first token, per-file before/after byte counts, a
+#       post-write growth assertion, and a guard check that each inserted block sits under its own
 #       CONFIG_KSU_SUSFS_* option.
 #   Still NOT built or run by the author. Compile/link evidence only, not booted.
 # v.20261129-mk2r3 — Aegis Mk2r3: every SUSFS feature gets a kernel call site. Mk2r2 shipped the SUSFS v2.3.0 core
@@ -454,9 +471,10 @@ jobs:
               || { echo "::error::arm64 does not select THREAD_INFO_IN_TASK; KSU_SUSFS cannot be enabled"; exit 1; }
             # The sus_path readdir hook needs filldir64(); it only exists with 32-bit compat.
             grep -q '^config COMPAT$' arch/arm64/Kconfig || { echo "::error::arm64 has no COMPAT option; filldir64() cannot be hooked"; exit 1; }
-            # Probes for the SUSFS hook step. Deliberately all *body* literals, never a function definition line:
-            # a definition can differ in qualifiers/return type/parameters (do_sys_open() is not 'static long' in this
-            # tree) while the body stays put. A miss here fails before any file is touched.
+            # Probes for the SUSFS hook step. Where a *body* literal exists it is preferred (a definition can differ in
+            # qualifiers/return type: do_sys_open() is not 'static long' in this tree). For the two functions whose body
+            # this tree backported (newuname, cmdline_proc_show) the definition prefix is probed instead, because the
+            # step replaces those functions whole. A miss here fails before any file is touched.
             while IFS= read -r probe; do
               grep -qF -- "${probe#*:}" "${probe%%:*}" \
                 || { echo "::error::SUSFS hook probe missing in ${probe%%:*}: '${probe#*:}'"; exit 1; }
@@ -467,8 +485,8 @@ jobs:
           fs/readdir.c:offsetof(struct linux_dirent64, d_name) + namlen + 1,
           fs/stat.c:stat->blocks = inode->i_blocks;
           fs/open.c:tmp = getname(filename);
-          kernel/sys.c:copy_to_user(name, utsname(), sizeof *name)
-          fs/proc/cmdline.c:saved_command_line);
+          kernel/sys.c:SYSCALL_DEFINE1(newuname,
+          fs/proc/cmdline.c:cmdline_proc_show(struct seq_file
           mm/mmap.c:*populate = len;
           fs/proc/task_mmu.c:dev_t dev = 0;
           PROBES
@@ -636,12 +654,15 @@ jobs:
           susfs_is_sus_path_dirent() and susfs_sus_map_redirect_path().  Both are declared in
           include/linux/susfs.h under their own option guard.
 
-          Anchor discipline: every anchor is a literal from the function BODY, never a definition line, so a
-          qualifier, return type or parameter change does not break the step (do_sys_open() is not declared
-          'static long' in this tree).  Every edit is an exact-string replacement that must match exactly once;
-          all edits for all files are validated before anything is written (two-phase, same discipline as
-          aegis_rekernel_hooks.py).  A failed anchor prints a grep -n hint for its first token.  A tree that
-          already carries the helper declarations is refused.
+          Anchor discipline: a splice into a function body is anchored on a body literal, never on the definition
+          line (do_sys_open() is not declared 'static long' in this tree).  Where this tree backported the function
+          body itself (newuname, cmdline_proc_show) the whole function is replaced instead, anchored by a regex on
+          the definition line and running to the closing brace at column 0 -- the replacement is byte-equivalent
+          when the hook is compiled out, so it is correct for both the 4.4 and the backported form.
+
+          Every edit must match exactly once; all edits for all files are validated before anything is written
+          (two-phase, same discipline as aegis_rekernel_hooks.py).  A failed anchor prints a grep -n hint for its
+          first token.  A tree that already carries the helper declarations is refused.
 
           Usage: aegis_susfs_hooks.py <kernel-tree>
           """
@@ -665,19 +686,32 @@ jobs:
                                  capture_output=True, text=True)
               return r.stdout.strip()
 
+          def fail(tag, n, old, rel, why="anchor"):
+              sys.exit("susfs-hooks: %s: %s matched %d times, expected exactly 1\n"
+                       "--- anchor ---\n%s--- end anchor ---\n--- nearby ---\n%s"
+                       % (tag, why, n, old, hint(rel, old) or "(first token not found)"))
+
           def once(s, old, new, rel, tag):
               n = s.count(old)
               if n != 1:
-                  sys.exit("susfs-hooks: %s: anchor matched %d times, expected exactly 1\n"
-                           "--- anchor ---\n%s--- end anchor ---\n--- nearby ---\n%s"
-                           % (tag, n, old, hint(rel, old) or "(first token not found)"))
+                  fail(tag, n, old, rel)
               return s.replace(old, new, 1)
+
+          def once_re(s, pattern, new, rel, tag):
+              """Whole-function replacement: pattern must match exactly once; `new` is taken literally."""
+              s2, n = re.subn(pattern, lambda m: new, s)
+              if n != 1:
+                  fail(tag, n, pattern.pattern, rel, "regex")
+              return s2
 
           def edit(rel, pairs):
               s = read(rel)
               before = len(s)
               for tag, old, new in pairs:
-                  s = once(s, old, new, rel, "%s:%s" % (rel, tag))
+                  if isinstance(old, re.Pattern):
+                      s = once_re(s, old, new, rel, "%s:%s" % (rel, tag))
+                  else:
+                      s = once(s, old, new, rel, "%s:%s" % (rel, tag))
               if len(s) <= before:
                   sys.exit("susfs-hooks: %s did not grow after patching" % rel)
               PLAN.append((rel, before, s))
@@ -897,16 +931,16 @@ jobs:
           ])
 
           # ---------------------------------------------------------------- spoof_uname: kernel/sys.c
+          # This tree backported the 5.x body (local tmp + copy out), so the whole function is replaced. The
+          # replacement keeps the original semantics when the hook is compiled out: same copy direction, same errno.
           edit("kernel/sys.c", [
            ("include",
             "#include <linux/utsname.h>\n",
             "#include <linux/utsname.h>\n#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs.h>\n#endif\n"),
            ("sys_newuname",
-            "\tint errno = 0;\n\n"
-            "\tdown_read(&uts_sem);\n"
-            "\tif (copy_to_user(name, utsname(), sizeof *name))\n"
-            "\t\terrno = -EFAULT;\n"
-            "\tup_read(&uts_sem);\n",
+            re.compile(r"(?ms)^SYSCALL_DEFINE1\(newuname, struct new_utsname __user \*, name\)\n\{\n.*?\n\}\n"),
+            "SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)\n"
+            "{\n"
             "\tstruct new_utsname tmp;\n"
             "\tint errno = 0;\n\n"
             "\tdown_read(&uts_sem);\n"
@@ -916,18 +950,22 @@ jobs:
             "\tsusfs_spoof_uname(&tmp);\n"
             "#endif\n"
             "\tif (copy_to_user(name, &tmp, sizeof(tmp)))\n"
-            "\t\terrno = -EFAULT;\n"),
+            "\t\terrno = -EFAULT;\n\n"
+            "\treturn errno;\n"
+            "}\n"),
           ])
 
           # ---------------------------------------------------------------- spoof_cmdline: fs/proc/cmdline.c
+          # Same treatment: the whole function is replaced, because the 5.8+ body (seq_puts/seq_putc) is likely in
+          # this tree. Behaviour without the hook is unchanged (same output, same return).
           edit("fs/proc/cmdline.c", [
            ("include",
             "#include <linux/proc_fs.h>\n",
             "#include <linux/proc_fs.h>\n#include <linux/slab.h>\n#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs.h>\n#endif\n"),
            ("cmdline_proc_show",
-            "\tseq_printf(m, \"%s\\n\", saved_command_line);\n"
-            "\treturn 0;\n"
-            "}\n",
+            re.compile(r"(?ms)^static int cmdline_proc_show\(struct seq_file \*m, void \*v\)\n\{\n.*?\n\}\n"),
+            "static int cmdline_proc_show(struct seq_file *m, void *v)\n"
+            "{\n"
             "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG\n"
             "\t/* the spoofer rewrites the buffer in place; fall back to the real line if allocation fails */\n"
             "\tchar *tmp = kzalloc(PAGE_SIZE, GFP_KERNEL);\n\n"
@@ -1048,7 +1086,13 @@ jobs:
           eq kernel/sys.c 'susfs_spoof_uname(' 1
           eq fs/proc/cmdline.c 'susfs_spoof_cmdline_or_bootconfig(' 1
           eq mm/mmap.c 'susfs_sus_map(' 1
-          eq fs/proc/task_mmu.c 'susfs_sus_map_redirect_path(' 2
+          eq fs/proc/task_mmu.c 'susfs_sus_map_redirect_path(' 2)
+
+          # the replaced functions must still be whole and once-defined, and carry the original behaviour path
+          eq kernel/sys.c 'SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)' 1
+          eq fs/proc/cmdline.c 'static int cmdline_proc_show(struct seq_file *m, void *v)' 1
+          grep -qF 'memcpy(&tmp, utsname(), sizeof(tmp));' kernel/sys.c || { echo "::error::kernel/sys.c: utsname snapshot missing"; exit 1; }
+          grep -qF 'seq_printf(m, "%s\n", saved_command_line);' fs/proc/cmdline.c || { echo "::error::fs/proc/cmdline.c: real cmdline fallback missing"; exit 1; }
 
           # every inserted block must sit under its own option guard, not under a neighbour's
           guard() { grep -qF -- "$2" "$1" || { echo "::error::$1: missing guard '$2'"; exit 1; }; }
@@ -2356,7 +2400,7 @@ jobs:
                         "uname(2) reaches it through sys_newuname()")
               hook("spoof_cmdline", "susfs",
                    src=[("fs/proc/cmdline.c", "susfs_spoof_cmdline_or_bootconfig(", 1)],
-                   func=[("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", "susfs_spoof_cmdline_or_bootconfig(")],
+                   func=[("fs/proc/cmdline.c", r"cmdline_proc_show\(struct seq_file", "susfs_spoof_cmdline_or_bootconfig(")],
                    obj=[("fs/proc/cmdline.o", "susfs_spoof_cmdline_or_bootconfig")],
                    syms=["susfs_spoof_cmdline_or_bootconfig"],
                    note="aegis_susfs_hooks.py: cmdline_proc_show() prints the spoofed buffer instead of saved_command_line")
