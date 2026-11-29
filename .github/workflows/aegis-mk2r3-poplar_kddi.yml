@@ -57,6 +57,19 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 #   (2) The post-write verification re-read through that same cache, so files that carried no "susfs" before the
 #       rewrite (fs/stat.c, fs/open.c, fs/readdir.c, ...) always reported "rewrite dropped the hook text".
 #       Verification now re-reads from disk.
+# v.20261129-r3j — Toolchain fetch/caching. The AOSP branch cloned the whole prebuilts/clang/host/linux-x86 repo
+#   (every revision it has ever carried) to use one directory. Changes:
+#   (1) The single clang directory is fetched as a gitiles archive
+#       (+archive/refs/heads/main/clang-rNNNNNN.tar.gz); the clone remains only as a fallback if that fails.
+#   (2) A "Resolve toolchain cache key" step derives a key from the toolchain and its exact revision, and
+#       actions/cache restores $TC on it, so a repeat run with the same toolchain downloads nothing.
+#   (3) Every branch is guarded by both the cache-hit flag and an executable check, so a stale or partial cache
+#       entry falls back to a fresh download instead of failing.
+# v.20261129-r3k — Hook step aborted on "fs/susfs.c: susfs_spin_lock missing". Only sus_path_list was required, and
+#   the core does not necessarily protect it with a spinlock. Changes:
+#   (1) The guard now requires only the list variable; the helper picks its locking from the file (spin_lock pair on
+#       susfs_spin_lock if present, else rcu_read_lock/rcu_read_unlock with list_for_each_entry_rcu).
+#   (2) The list_head member name is read from struct sus_path instead of assuming `list`.
 # ─────────────────────────────────────────────────────────────────────────────
 # WHAT THIS BUILDS
 #   arm64 Linux 4.4.302 for the Sony Xperia XZ1 SOV36 (poplar_kddi, msm8998), from the LineageOS 23.2 tree, with
@@ -221,6 +234,7 @@ jobs:
       CLANG20_REV: r547379
       CLANG19_REV: r536225
       CLANG_REPO: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+      CLANG_ARCHIVE: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main
       CLANG_REF: refs/heads/main
       NEUTRON19_URL: https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/10032024/neutron-clang-10032024.tar.zst
       WEEBX_URL: https://github.com/XSans0/WeebX-Clang/releases/download/WeebX-Clang-20.0.0git-release/WeebX-Clang-20.0.0git.tar.gz
@@ -444,42 +458,93 @@ jobs:
           fi
           echo "preflight OK"
 
+      - name: Resolve toolchain cache key
+        shell: bash
+        run: |
+          set -euo pipefail
+          REV=""
+          case "$IN_TOOLCHAIN" in
+            aosp|aosp19)
+              if [ -n "$CLANG_REV_INPUT" ]; then REV="$CLANG_REV_INPUT"
+              elif [ "$IN_TOOLCHAIN" = "aosp19" ]; then REV="$CLANG19_REV"
+              else REV="$CLANG20_REV"; fi
+              KEY="tc-aosp-clang-$REV"
+              ;;
+            neutron19) KEY="tc-neutron-10032024" ;;
+            weebx)     KEY="tc-weebx-20.0.0git" ;;
+            zyc_stable)
+              u="$(curl -fsSL "$ZYC_LINK_URL")"
+              [[ "$u" =~ ^https:// ]] || { echo "::error::bad zyc link '$u'"; exit 1; }
+              KEY="tc-zyc-$(printf '%s' "$u" | sha256sum | cut -c1-16)"
+              ;;
+            *) echo "::error::bad toolchain '$IN_TOOLCHAIN'"; exit 1 ;;
+          esac
+          { echo "TC_KEY=$KEY"; echo "CLANG_REV=$REV"; } >> "$GITHUB_ENV"
+          echo "toolchain cache key: $KEY"
+
+      - name: Restore toolchain cache
+        id: tccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.TC }}
+          key: ${{ env.TC_KEY }}
+
       - name: Install toolchain
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p "$TC/bin"
+          CACHED="${{ steps.tccache.outputs.cache-hit }}"
+          if [ "$CACHED" = "true" ]; then
+            echo "toolchain cache hit for $TC_KEY"
+          else
+            echo "toolchain cache miss for $TC_KEY; fetching"
+          fi
           case "$IN_TOOLCHAIN" in
             aosp|aosp19)
-              REV="$CLANG_REV_INPUT"
-              if [ -z "$REV" ]; then
-                if [ "$IN_TOOLCHAIN" = "aosp19" ]; then REV="$CLANG19_REV"; else REV="$CLANG20_REV"; fi
-              fi
-              git clone -q --depth=1 -b "$CLANG_REF" "$CLANG_REPO" "$TC/aosp" 2>/dev/null || {
-                mkdir -p "$TC/aosp" && git -C "$TC/aosp" init -q && git -C "$TC/aosp" remote add origin "$CLANG_REPO" \
-                  && git -C "$TC/aosp" fetch -q --depth=1 origin "$CLANG_REF" && git -C "$TC/aosp" checkout -q FETCH_HEAD
-              }
-              # clang-rNNNNNN directories live on main; do not fetch the short rev as a ref
+              REV="$CLANG_REV"
               CLANG_ROOT="$TC/aosp/clang-$REV"
+              if [ "$CACHED" != "true" ] || [ ! -x "$CLANG_ROOT/bin/clang" ]; then
+                mkdir -p "$CLANG_ROOT"
+                # gitiles archive of just this clang directory; the prebuilts repo carries every revision it ever had
+                if ! curl -fsSL "$CLANG_ARCHIVE/clang-$REV.tar.gz" | tar -xzf - -C "$CLANG_ROOT"; then
+                  echo "::warning::archive fetch failed for clang-$REV; falling back to a shallow clone"
+                  rm -rf "$CLANG_ROOT" "$TC/aospg"
+                  git clone -q --depth=1 -b "$CLANG_REF" "$CLANG_REPO" "$TC/aospg"
+                  CLANG_ROOT="$TC/aospg/clang-$REV"
+                fi
+              fi
               [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
               ;;
             neutron19)
-              curl -fsSL "$NEUTRON19_URL" -o "$TC/neutron.tar.zst"
-              mkdir -p "$TC/neutron" && tar --zstd -xf "$TC/neutron.tar.zst" -C "$TC/neutron"
               CLANG_ROOT="$TC/neutron"
+              if [ "$CACHED" != "true" ] || [ ! -x "$CLANG_ROOT/bin/clang" ]; then
+                rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
+                curl -fsSL "$NEUTRON19_URL" -o "$TC/neutron.tar.zst"
+                tar --zstd -xf "$TC/neutron.tar.zst" -C "$CLANG_ROOT"
+              fi
+              [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
               ;;
             weebx)
-              curl -fsSL "$WEEBX_URL" -o "$TC/weebx.tar.gz"
-              echo "$WEEBX_SHA256  $TC/weebx.tar.gz" | sha256sum -c -
-              mkdir -p "$TC/weebx" && tar -xzf "$TC/weebx.tar.gz" -C "$TC/weebx"
-              CLANG_ROOT="$(find "$TC/weebx" -maxdepth 3 -type d -name bin | head -n1 | xargs dirname)"
+              CLANG_ROOT="$TC/weebx"
+              if [ "$CACHED" != "true" ] || [ -z "$(find "$CLANG_ROOT" -maxdepth 3 -type f -name clang 2>/dev/null)" ]; then
+                rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
+                curl -fsSL "$WEEBX_URL" -o "$TC/weebx.tar.gz"
+                echo "$WEEBX_SHA256  $TC/weebx.tar.gz" | sha256sum -c -
+                tar -xzf "$TC/weebx.tar.gz" -C "$CLANG_ROOT"
+              fi
+              CLANG_ROOT="$(find "$CLANG_ROOT" -maxdepth 3 -type d -name bin | head -n1 | xargs dirname)"
               ;;
             zyc_stable)
-              url="$(curl -fsSL "$ZYC_LINK_URL")"
-              [[ "$url" =~ ^https:// ]] || { echo "::error::bad zyc link '$url'"; exit 1; }
-              curl -fsSL "$url" -o "$TC/zyc.tar.gz"
-              mkdir -p "$TC/zyc" && tar -xzf "$TC/zyc.tar.gz" -C "$TC/zyc"
-              CLANG_ROOT="$(find "$TC/zyc" -maxdepth 3 -type d -name bin | head -n1 | xargs dirname)"
+              CLANG_ROOT="$TC/zyc"
+              if [ "$CACHED" != "true" ] || [ -z "$(find "$CLANG_ROOT" -maxdepth 3 -type f -name clang 2>/dev/null)" ]; then
+                url="$(curl -fsSL "$ZYC_LINK_URL")"
+                [[ "$url" =~ ^https:// ]] || { echo "::error::bad zyc link '$url'"; exit 1; }
+                rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
+                curl -fsSL "$url" -o "$TC/zyc.tar.gz"
+                tar -xzf "$TC/zyc.tar.gz" -C "$CLANG_ROOT"
+              fi
+              CLANG_ROOT="$(find "$CLANG_ROOT" -maxdepth 3 -type d -name bin | head -n1 | xargs dirname)"
               ;;
           esac
           echo "$CLANG_ROOT/bin" >> "$GITHUB_PATH"
@@ -662,13 +727,16 @@ jobs:
 
           # ---------------------------------------------------------------- the one appended core helper
           sc = get("fs/susfs.c")
-          for sym in ("sus_path_list", "susfs_spin_lock"):
-              if sym not in sc:
-                  sys.exit("::error::fs/susfs.c: %s missing (SUSFS core changed; fix the helper below)" % sym)
+          if "sus_path_list" not in sc:
+              sys.exit("::error::fs/susfs.c: sus_path_list missing (SUSFS core changed; fix the helper below)")
           m = re.search(r"struct sus_path \{(.*?)\n\};", sc, re.S)
           if not m:
               sys.exit("::error::fs/susfs.c: no struct sus_path definition found")
           body = m.group(1)
+          lm = re.search(r"struct list_head\s*(\w+);", body)
+          if not lm:
+              sys.exit("::error::fs/susfs.c: no list_head member in struct sus_path:\n%s" % body)
+          member = lm.group(1)
           pm = re.search(r"struct path\s*(\*?)\s*(\w+);", body)
           if pm:
               acc = "node->%s%s->dentry" % (pm.group(2), "" if pm.group(1) else ".")
@@ -677,6 +745,13 @@ jobs:
               if not pm:
                   sys.exit("::error::fs/susfs.c: cannot find a path/dentry member in struct sus_path:\n%s" % body)
               acc = "node->%s" % pm.group(2)
+          # Locking follows the core: spinlock if it has one, otherwise the RCU discipline it must already use.
+          if "susfs_spin_lock" in sc:
+              lock_in, lock_out = "spin_lock(&susfs_spin_lock);", "spin_unlock(&susfs_spin_lock);"
+              iterate = "list_for_each_entry(node, &sus_path_list, %s)" % member
+          else:
+              lock_in, lock_out = "rcu_read_lock();", "rcu_read_unlock();"
+              iterate = "list_for_each_entry_rcu(node, &sus_path_list, %s)" % member
 
           put("fs/susfs.c", sc + """
           /* ---- Aegis Mk2r3: readdir() has (ino, name) only, so match a sus_path entry on (ino, basename) ------ */
@@ -688,9 +763,9 @@ jobs:
 
           	if (!name || namlen <= 0)
           		return 0;
-          	spin_lock(&susfs_spin_lock);
-          	list_for_each_entry(node, &sus_path_list, list) {
-          		struct dentry *d = %s;
+          	%(lock_in)s
+          	%(iterate)s {
+          		struct dentry *d = %(acc)s;
           		if (!d || !d->d_inode || d->d_inode->i_ino != ino)
           			continue;
           		if (d->d_name.len == (u32)namlen && !memcmp(d->d_name.name, name, namlen)) {
@@ -698,11 +773,11 @@ jobs:
           			break;
           		}
           	}
-          	spin_unlock(&susfs_spin_lock);
+          	%(lock_out)s
           	return ret;
           }
           #endif
-          """ % acc)
+          """ % {"lock_in": lock_in, "lock_out": lock_out, "iterate": iterate, "acc": acc})
 
           hdr = get("include/linux/susfs.h")
           put("include/linux/susfs.h", hdr + """
