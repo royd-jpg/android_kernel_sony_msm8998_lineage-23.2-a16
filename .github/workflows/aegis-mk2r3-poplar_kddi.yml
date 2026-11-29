@@ -14,8 +14,8 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 #         open_redirect  fs/open.c do_sys_open(),
 #         spoof_uname    kernel/sys.c SYSCALL_DEFINE1(newuname),
 #         spoof_cmdline  fs/proc/cmdline.c cmdline_proc_show(),
-#         sus_map        mm/mmap.c mmap_region() (flags the VMA) + fs/proc/task_mmu.c (reports the decoy),
-#       and appends the two missing core helpers (susfs_is_sus_path_dirent, susfs_sus_map_redirect_path).
+#         sus_map        fs/proc/task_mmu.c show_map_vma(),
+#       and appends the one missing core helper (susfs_is_sus_path_dirent).
 #   (2) Those six features move from class=advisory to class=required in the hook-coverage gate.
 #   (3) New "Validate SUSFS hook sites" checks; the hook step leaves a reversible audit patch in the artifacts.
 # v.20261129-r3a — Preflight died on "SUSFS hook anchor missing in fs/open.c: 'static long do_sys_open('".
@@ -31,15 +31,25 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 #   has no such include, and the other include anchors were never verified either. Changes:
 #   (1) include anchors dropped from Preflight; the patcher inserts its own includes after the first #include line
 #       of each file (no anchor to drift), so nothing depends on which headers a file already carries.
-#   (2) sus_map retargeted: the flag is set in mmap_region() (in do_mmap() the *populate tail no longer uses
-#       vm_flags) and the decoy is printed at the show_vma_header_prefix(m, call site.
-#   (3) Probes are code-only and were re-derived from the tree: 12 entries.
-# v.20261129-r3e — Install toolchain died on "fatal: couldn't find remote ref r536225".
-#   AOSP prebuilts keep clang-rNNNNNN as directories on main; there is no remote ref named r536225.
-#   Removed the second fetch/checkout of $REV. Both clang-r536225 and clang-r547379 remain on current main.
-# v.20261129-r3f — git apply of KSUN glue patch failed with "kernel/Kbuild: No such file or directory".
-#   The glue patch paths are relative to the KernelSU-Next root. Changed to
-#   git -C KernelSU-Next apply --verbose "$PWD/$KSUN_GLUE_PATCH_SEL".
+#   (2) sus_map retargeted onto mmap_region(); probes became code-only (12 entries).
+# v.20261129-r3e — Install toolchain died on "fatal: couldn't find remote ref r536225". AOSP prebuilts keep
+#   clang-rNNNNNN as directories on main; there is no such remote ref. Second fetch/checkout of $REV removed.
+# v.20261129-r3f — git apply of the KSUN glue patch failed with "kernel/Kbuild: No such file or directory".
+#   The glue patch paths are relative to the KernelSU-Next root, so it is applied with -C KernelSU-Next.
+# v.20261129-r3g — Hook step aborted on "fs/susfs.c: sus_map_list missing". The v2.3.0 core has no sus_map list
+#   and no mmap-time function: susfs_add_sus_map() flags the *inode* and the decision is the SUSFS_IS_INODE_SUS_MAP()
+#   macro from susfs_def.h, with show_map_vma() skipping the line. Changes:
+#   (1) mm/mmap.c hook and the sus_map_list helper dropped; sus_map is now one early return in show_map_vma().
+#   (2) susfs_sus_kstat_spoof_generic_fillattr() returns void -> called as a statement, arg count taken from the
+#       header (2 args here, 3 on trees that carry result_mask).
+#   (3) susfs_spoof_cmdline_or_bootconfig() takes the seq_file and returns int (0 = handled), it is not char *.
+#   (4) SUSFS prototypes are emitted locally per file, copied from susfs.h when it declares them, so the build does
+#       not depend on that header declaring them at all; arg counts come from the declaration.
+#   (5) lookup_fast() uses `goto unlazy` (returning -ECHILD there would leak rcu_read_lock).
+#   (6) The sus_path readdir helper derives its struct accessor from the actual struct sus_path layout.
+# v.20261129-r3h — Formatting only. The two heredoc bodies in the SUSFS apply step (<<'EOF') and in Preflight
+#   (<<'PROBES') sat at column 0 while every other block-scalar line sat at the block indentation; both are now
+#   indented with their terminators, so no line depends on the parser accepting outdented scalar content.
 # ─────────────────────────────────────────────────────────────────────────────
 # WHAT THIS BUILDS
 #   arm64 Linux 4.4.302 for the Sony Xperia XZ1 SOV36 (poplar_kddi, msm8998), from the LineageOS 23.2 tree, with
@@ -380,6 +390,7 @@ jobs:
                 || { echo "::error::SUSFS hook probe missing in ${probe%%:*}: '${probe#*:}'"; exit 1; }
             done <<'PROBES'
           fs/namei.c:__d_lookup_rcu(parent, &nd->last, &seq)
+          fs/namei.c:unlazy:
           fs/namei.c:d_is_negative(path.dentry)
           fs/readdir.c:offsetof(struct linux_dirent, d_name) + namlen + 2,
           fs/readdir.c:offsetof(struct linux_dirent64, d_name) + namlen + 1,
@@ -387,9 +398,7 @@ jobs:
           fs/open.c:tmp = getname(filename);
           kernel/sys.c:SYSCALL_DEFINE1(newuname,
           fs/proc/cmdline.c:cmdline_proc_show(struct seq_file
-          mm/mmap.c:find_vma_prev(mm, addr, &prev);
           fs/proc/task_mmu.c:show_vma_header_prefix(m,
-          fs/proc/task_mmu.c:seq_file_path(m, file,
           fs/fs-writeback.c:__writeback_single_inode
           PROBES
           fi
@@ -486,7 +495,7 @@ jobs:
             mkdir -p "$(dirname "$f")"; cp "$F/$f" "$f"
           done
           grep -q 'susfs' fs/Makefile || echo 'obj-$(CONFIG_KSU_SUSFS) += susfs.o' >> fs/Makefile
-          grep -q 'KSU_SUSFS' fs/Kconfig || { printf '\nsource "fs/susfs.c"\n' >/dev/null; cat >> fs/Kconfig <<'EOF'
+          grep -q 'KSU_SUSFS' fs/Kconfig || cat >> fs/Kconfig <<'EOF'
 
           config KSU_SUSFS
           	bool "SUSFS"
@@ -494,8 +503,7 @@ jobs:
           	help
           	  SUSFS v2.3.0 (faryx a9b98d40).
           EOF
-          }
-          # Glue patch paths are relative to KernelSU-Next root
+          # Glue patch paths are relative to the KernelSU-Next root
           git -C KernelSU-Next apply --verbose "$PWD/$KSUN_GLUE_PATCH_SEL"
           grep -q 'SUSFS_MAGIC' KernelSU-Next/kernel/supercall/supercall.c || { echo "::error::SUSFS_MAGIC dispatch missing in supercall.c"; exit 1; }
           grep -q 'susfs_init();' KernelSU-Next/kernel/core/init.c || { echo "::error::susfs_init() call missing in core/init.c"; exit 1; }
@@ -515,8 +523,8 @@ jobs:
           #!/usr/bin/env python3
           """Aegis Mk2r3: add the kernel-side call site for every SUSFS feature.
 
-          The SUSFS v2.3.0 core (fs/susfs.c) carries the data structures and the decision helpers for all nine
-          approved options, but the tree it is ported from only wires SUS_MOUNT (fs/namespace.c) and try_umount
+          The SUSFS v2.3.0 core carries the data structures and the decision helpers for all nine approved
+          options, but the tree it is ported from only wires SUS_MOUNT (fs/namespace.c) and try_umount
           (KernelSU-Next).  Without VFS call sites every other feature is accepted by userspace and never
           consulted.  This script adds the missing call sites:
 
@@ -526,13 +534,13 @@ jobs:
             open_redirect   fs/open.c     do_sys_open() (target rewritten before do_filp_open)
             spoof_uname     kernel/sys.c  SYSCALL_DEFINE1(newuname) (whole-function replacement)
             spoof_cmdline   fs/proc/cmdline.c cmdline_proc_show() (whole-function replacement)
-            sus_map         mm/mmap.c     mmap_region() (flags the VMA)
-                            fs/proc/task_mmu.c show_map_vma() (dev/ino/name report the decoy)
+            sus_map         fs/proc/task_mmu.c show_map_vma() (line skipped, inode flag + SUSFS_IS_INODE_SUS_MAP)
 
-          Includes are inserted after the first #include line of each touched file, so no include anchor can
-          drift.  Two-phase: every anchor must match exactly once and every post-check must hold before a byte
-          is written; a failure prints a grep -n hint for the first token.  A tree that already carries the
-          call sites is refused.
+          sus_map needs no mm/ hook in v2.3.0: susfs_add_sus_map() flags the inode and the macro from susfs_def.h
+          is the whole test.  Includes are inserted after the first #include line of each touched file, so no
+          include anchor can drift.  Two-phase: every anchor must match exactly once and every post-check must
+          hold before a byte is written; a failure prints a grep -n hint.  A tree that already carries the call
+          sites is refused.
 
           Usage: aegis_susfs_hooks.py <kernel-tree>
           """
@@ -540,7 +548,6 @@ jobs:
 
           root = sys.argv[1]
           TEXT = {}
-          EDITS = []
           NEW = {}
 
           def get(rel):
@@ -551,6 +558,9 @@ jobs:
                   with open(p, encoding="utf-8", errors="surrogateescape") as f:
                       TEXT[rel] = f.read()
               return TEXT[rel]
+
+          def have(rel):
+              return os.path.isfile(os.path.join(root, rel))
 
           def put(rel, txt):
               NEW[rel] = txt
@@ -585,13 +595,42 @@ jobs:
               put(rel, new)
 
           def inc(rel, *lines):
-              """Insert includes after the first #include line of the file."""
+              """Insert lines after the first #include line of the file."""
               txt = get(rel)
               m = re.search(r"^#include [^\n]*\n", txt, re.M)
               if not m:
                   die(rel, "#include", "no #include line to insert after")
               ins = "".join(l + "\n" for l in lines)
               put(rel, txt[:m.end()] + ins + txt[m.end():])
+
+          def decl(name):
+              """A declaration for `name`: the one susfs.h carries, else None."""
+              if not have("include/linux/susfs.h"):
+                  return None
+              t = get("include/linux/susfs.h")
+              m = re.search(r"^[ \t]*(?:extern\s+)?[A-Za-z_][\w \t\*]*\b%s\s*\([^;{]*\)\s*;" % re.escape(name), t, re.M)
+              return m.group(0).strip() if m else None
+
+          def arity(d):
+              inner = d[d.index("(") + 1:d.rindex(")")].strip()
+              if not inner or inner == "void":
+                  return 0
+              return inner.count(",") + 1
+
+          def extern(rel, name, fallback, guard):
+              inc(rel, "#ifdef %s" % guard, decl(name) or fallback, "#endif")
+
+          def call(rel, name, defaults, guard):
+              d = decl(name)
+              n = len(defaults) if d is None else arity(d)
+              if n == 0:
+                  args = []
+              elif n == len(defaults):
+                  args = defaults
+              else:
+                  sys.exit("::error::%s: %s takes %d args (%s); extend the call in aegis_susfs_hooks.py"
+                           % (rel, name, n, d))
+              return "%s(%s)" % (name, ", ".join(args))
 
           def check_in(rel, func_re, needle, label=""):
               """Assert `needle` sits inside the function matched by func_re."""
@@ -607,38 +646,41 @@ jobs:
 
           SUSFS_H = "#include <linux/susfs.h>"
 
-          # ---------------------------------------------------------------- core helpers appended to fs/susfs.c
+          # ---------------------------------------------------------------- the one appended core helper
           sc = get("fs/susfs.c")
-          for sym in ("sus_path_list", "sus_map_list", "susfs_spin_lock"):
+          for sym in ("sus_path_list", "susfs_spin_lock"):
               if sym not in sc:
-                  sys.exit("::error::fs/susfs.c: %s missing (SUSFS core changed; fix the helpers below)" % sym)
-          if "->path->dentry" in sc:
-              P = "node->path->dentry"
-              RET = "node->path"
-          elif re.search(r"struct path path;", sc):
-              P = "node->path.dentry"
-              RET = "&node->path"
+                  sys.exit("::error::fs/susfs.c: %s missing (SUSFS core changed; fix the helper below)" % sym)
+          m = re.search(r"struct sus_path \{(.*?)\n\};", sc, re.S)
+          if not m:
+              sys.exit("::error::fs/susfs.c: no struct sus_path definition found")
+          body = m.group(1)
+          pm = re.search(r"struct path\s*(\*?)\s*(\w+);", body)
+          if pm:
+              acc = "node->%s%s->dentry" % (pm.group(2), "" if pm.group(1) else ".")
           else:
-              sys.exit("::error::fs/susfs.c: cannot tell how struct sus_path stores its path")
+              pm = re.search(r"struct dentry\s*(\*?)\s*(\w+);", body)
+              if not pm:
+                  sys.exit("::error::fs/susfs.c: cannot find a path/dentry member in struct sus_path:\n%s" % body)
+              acc = "node->%s" % pm.group(2)
 
-          HELPERS = """
-          /* ---- Aegis Mk2r3: helpers for the VFS call sites below ------------------------------- */
+          put("fs/susfs.c", sc + """
+          /* ---- Aegis Mk2r3: readdir() has (ino, name) only, so match a sus_path entry on (ino, basename) ------ */
           #ifdef CONFIG_KSU_SUSFS_SUS_PATH
-          /* readdir() has (ino, name) only; match the basename of a sus_path entry. */
-          bool susfs_is_sus_path_dirent(unsigned long ino, const char *name, int namlen)
+          int susfs_is_sus_path_dirent(unsigned long ino, const char *name, int namlen)
           {
           	struct sus_path *node;
-          	bool ret = false;
+          	int ret = 0;
 
           	if (!name || namlen <= 0)
-          		return false;
+          		return 0;
           	spin_lock(&susfs_spin_lock);
           	list_for_each_entry(node, &sus_path_list, list) {
-          		struct dentry *d = %(P)s;
+          		struct dentry *d = %s;
           		if (!d || !d->d_inode || d->d_inode->i_ino != ino)
           			continue;
           		if (d->d_name.len == (u32)namlen && !memcmp(d->d_name.name, name, namlen)) {
-          			ret = true;
+          			ret = 1;
           			break;
           		}
           	}
@@ -646,55 +688,37 @@ jobs:
           	return ret;
           }
           #endif
-
-          #ifdef CONFIG_KSU_SUSFS_SUS_MAP
-          /* Return the decoy path registered for `file`, or NULL.  Entries outlive the lock. */
-          struct path *susfs_sus_map_redirect_path(struct file *file)
-          {
-          	struct sus_path_dummy_unused *unused;
-          	struct sus_map *node;
-
-          	if (!file || !file->f_path.dentry || !file->f_path.dentry->d_inode)
-          		return NULL;
-          	spin_lock(&susfs_spin_lock);
-          	list_for_each_entry(node, &sus_map_list, list) {
-          		struct dentry *d = %(P)s;
-          		if (d && d->d_inode && d->d_inode == file->f_path.dentry->d_inode) {
-          			spin_unlock(&susfs_spin_lock);
-          			return %(RET)s;
-          		}
-          	}
-          	spin_unlock(&susfs_spin_lock);
-          	return NULL;
-          }
-          #endif
-          """ % {"P": P, "RET": RET}
-          put("fs/susfs.c", sc + HELPERS)
+          """ % acc)
 
           hdr = get("include/linux/susfs.h")
           put("include/linux/susfs.h", hdr + """
-          /* ---- Aegis Mk2r3: VFS hook helpers ---------------------------------------------------- */
+          /* ---- Aegis Mk2r3: readdir() helper ---------------------------------------------------------------- */
           #ifdef CONFIG_KSU_SUSFS_SUS_PATH
-          bool susfs_is_sus_path_dirent(unsigned long ino, const char *name, int namlen);
-          #endif
-          #ifdef CONFIG_KSU_SUSFS_SUS_MAP
-          struct path *susfs_sus_map_redirect_path(struct file *file);
+          int susfs_is_sus_path_dirent(unsigned long ino, const char *name, int namlen);
           #endif
           """)
 
           # ---------------------------------------------------------------- sus_path: fs/namei.c
           inc("fs/namei.c", SUSFS_H)
+          extern("fs/namei.c", "susfs_is_inode_sus_path",
+                 "extern bool susfs_is_inode_sus_path(struct inode *inode);", "CONFIG_KSU_SUSFS_SUS_PATH")
           once_line("fs/namei.c", "dentry = __d_lookup_rcu(parent, &nd->last, &seq);",
                     """#ifdef CONFIG_KSU_SUSFS_SUS_PATH
           	if (dentry && unlikely(susfs_is_inode_sus_path(dentry->d_inode)) &&
           	    unlikely(nd->flags & LOOKUP_RCU))
-          		return -ECHILD;
+          		goto unlazy;
           #endif""".replace("          ", ""), after=True, label="sus_path lookup_fast")
           once_line("fs/namei.c", "if (unlikely(d_is_negative(path.dentry))) {",
                     """#ifdef CONFIG_KSU_SUSFS_SUS_PATH
-          	if (unlikely(susfs_is_inode_sus_path(d_inode(path.dentry->d_parent)))) {
-          		path_to_nameidata(&path, nd);
-          		return -ENOENT;
+          	{
+          		struct inode *si = d_inode(path.dentry);
+          		struct inode *pi = d_inode(path.dentry->d_parent);
+
+          		if (unlikely((si && susfs_is_inode_sus_path(si)) ||
+          			     (pi && susfs_is_inode_sus_path(pi)))) {
+          			path_to_nameidata(&path, nd);
+          			return -ENOENT;
+          		}
           	}
           #endif""".replace("          ", ""), label="sus_path walk_component")
 
@@ -713,23 +737,34 @@ jobs:
 
           # ---------------------------------------------------------------- sus_kstat: fs/stat.c
           inc("fs/stat.c", SUSFS_H)
+          extern("fs/stat.c", "susfs_sus_kstat_spoof_generic_fillattr",
+                 "extern void susfs_sus_kstat_spoof_generic_fillattr(struct inode *inode, struct kstat *stat);",
+                 "CONFIG_KSU_SUSFS_SUS_KSTAT")
           once_line("fs/stat.c", "stat->blocks = inode->i_blocks;",
-                    """#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
-          	if (unlikely(susfs_sus_kstat_spoof_generic_fillattr(inode, stat)))
-          		return;
-          #endif""".replace("          ", ""), label="sus_kstat generic_fillattr")
+                    ("""#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT
+          	%s;
+          #endif""" % call("fs/stat.c", "susfs_sus_kstat_spoof_generic_fillattr",
+                            ["inode", "stat"], "CONFIG_KSU_SUSFS_SUS_KSTAT")).replace("          ", ""),
+                    label="sus_kstat generic_fillattr")
 
           # ---------------------------------------------------------------- open_redirect: fs/open.c
           inc("fs/open.c", SUSFS_H)
+          extern("fs/open.c", "susfs_open_redirect_spoof_do_sys_openat",
+                 "extern void susfs_open_redirect_spoof_do_sys_openat(struct filename **filename, int *flags);",
+                 "CONFIG_KSU_SUSFS_OPEN_REDIRECT")
           once_line("fs/open.c", "tmp = getname(filename);",
-                    """#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
-          	susfs_open_redirect_spoof_do_sys_openat(&tmp, &flags);
-          #endif""".replace("          ", ""), after=True, label="open_redirect do_sys_open")
+                    ("""#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT
+          	%s;
+          #endif""" % call("fs/open.c", "susfs_open_redirect_spoof_do_sys_openat",
+                            ["&tmp", "&flags"], "CONFIG_KSU_SUSFS_OPEN_REDIRECT")).replace("          ", ""),
+                    after=True, label="open_redirect do_sys_open")
 
           # ---------------------------------------------------------------- spoof_uname: kernel/sys.c
           inc("kernel/sys.c", SUSFS_H)
+          extern("kernel/sys.c", "susfs_spoof_uname",
+                 "extern void susfs_spoof_uname(struct new_utsname *new);", "CONFIG_KSU_SUSFS_SPOOF_UNAME")
           once_re("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,.*?\n\}\n",
-                  """SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
+                  ("""SYSCALL_DEFINE1(newuname, struct new_utsname __user *, name)
           {
           	struct new_utsname tmp;
 
@@ -737,69 +772,46 @@ jobs:
           	memcpy(&tmp, utsname(), sizeof(tmp));
           	up_read(&uts_sem);
           #ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME
-          	susfs_spoof_uname(&tmp);
+          	%s;
           #endif
           	if (copy_to_user(name, &tmp, sizeof(tmp)))
           		return -EFAULT;
           	return 0;
           }
-          """.replace("          ", ""), label="spoof_uname newuname")
+          """ % call("kernel/sys.c", "susfs_spoof_uname", ["&tmp"], "CONFIG_KSU_SUSFS_SPOOF_UNAME")).replace("          ", ""),
+                  label="spoof_uname newuname")
 
           # ---------------------------------------------------------------- spoof_cmdline: fs/proc/cmdline.c
           inc("fs/proc/cmdline.c", SUSFS_H)
+          extern("fs/proc/cmdline.c", "susfs_spoof_cmdline_or_bootconfig",
+                 "extern int susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);",
+                 "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG")
           once_re("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(.*?\n\}\n",
-                  """static int cmdline_proc_show(struct seq_file *m, void *v)
+                  ("""static int cmdline_proc_show(struct seq_file *m, void *v)
           {
           #ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
-          	char *spoofed = susfs_spoof_cmdline_or_bootconfig();
-
-          	if (spoofed) {
-          		seq_puts(m, spoofed);
+          	if (!%s) {
           		seq_putc(m, '\\n');
           		return 0;
           	}
           #endif
-          	seq_printf(m, "%s\\n", saved_command_line);
+          	seq_printf(m, "%%s\\n", saved_command_line);
           	return 0;
           }
-          """.replace("          ", ""), label="spoof_cmdline cmdline_proc_show")
-
-          # ---------------------------------------------------------------- sus_map: mm/mmap.c
-          inc("mm/mmap.c", SUSFS_H,
-              "#ifndef AS_FLAGS_SUS_MAP",
-              "#define AS_FLAGS_SUS_MAP 0x40000000",
-              "#endif")
-          once_line("mm/mmap.c", "find_vma_prev(mm, addr, &prev);",
-                    """#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-          	if (unlikely(susfs_sus_map(file, addr, len)))
-          		vm_flags |= AS_FLAGS_SUS_MAP;
-          #endif""".replace("          ", ""), after=True, label="sus_map mmap_region")
+          """ % call("fs/proc/cmdline.c", "susfs_spoof_cmdline_or_bootconfig", ["m"],
+                     "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG")).replace("          ", ""),
+                  label="spoof_cmdline cmdline_proc_show")
 
           # ---------------------------------------------------------------- sus_map: fs/proc/task_mmu.c
-          inc("fs/proc/task_mmu.c", SUSFS_H,
-              "#ifndef AS_FLAGS_SUS_MAP",
-              "#define AS_FLAGS_SUS_MAP 0x40000000",
-              "#endif")
+          # v2.3.0 has no mmap-time function: the inode carries the flag and the macro is the whole test.
+          if "SUSFS_IS_INODE_SUS_MAP" not in get("include/linux/susfs_def.h"):
+              sys.exit("::error::include/linux/susfs_def.h: SUSFS_IS_INODE_SUS_MAP missing (sus_map cannot be wired)")
+          inc("fs/proc/task_mmu.c", SUSFS_H, "#include <linux/susfs_def.h>")
           once_line("fs/proc/task_mmu.c", "show_vma_header_prefix(m,",
                     """#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-          	if (vma->vm_flags & AS_FLAGS_SUS_MAP) {
-          		struct path *rp = susfs_sus_map_redirect_path(vma->vm_file);
-          		if (rp) {
-          			dev = rp->dentry->d_inode->i_sb->s_dev;
-          			ino = rp->dentry->d_inode->i_ino;
-          		}
-          	}
-          #endif""".replace("          ", ""), label="sus_map dev/ino")
-          once_line("fs/proc/task_mmu.c", "seq_file_path(m, file,",
-                    """#ifdef CONFIG_KSU_SUSFS_SUS_MAP
-          	if (vma->vm_flags & AS_FLAGS_SUS_MAP) {
-          		struct path *rp = susfs_sus_map_redirect_path(vma->vm_file);
-          		if (rp)
-          			seq_path(m, rp, "\\n");
-          		else
-          			seq_file_path(m, file, "\\n");
-          	} else
-          #endif""".replace("          ", ""), label="sus_map name")
+          	if (file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))
+          		return 0;
+          #endif""".replace("          ", ""), label="sus_map show_map_vma")
 
           # ---------------------------------------------------------------- post-checks: each hook inside its function
           check_in("fs/namei.c", r"^static int lookup_fast\(", "susfs_is_inode_sus_path(", "sus_path lookup_fast")
@@ -809,8 +821,7 @@ jobs:
           check_in("fs/open.c", r"^long do_sys_open\(", "susfs_open_redirect_spoof_do_sys_openat(", "open_redirect")
           check_in("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "susfs_spoof_uname(", "spoof_uname")
           check_in("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", "susfs_spoof_cmdline_or_bootconfig(", "spoof_cmdline")
-          check_in("mm/mmap.c", r"^unsigned long mmap_region\(", "susfs_sus_map(", "sus_map mmap_region")
-          check_in("fs/proc/task_mmu.c", r"^static int show_map_vma\(", "susfs_sus_map_redirect_path(", "sus_map report")
+          check_in("fs/proc/task_mmu.c", r"^static int show_map_vma\(", "SUSFS_IS_INODE_SUS_MAP(", "sus_map")
 
           # ---------------------------------------------------------------- post-checks: replaced functions stay whole
           for rel, func, must in (
@@ -827,7 +838,7 @@ jobs:
               with open(os.path.join(root, rel), "w", encoding="utf-8", errors="surrogateescape") as f:
                   f.write(txt)
           for rel in NEW:
-              if "susfs" not in get(rel) and rel != "fs/susfs.c":
+              if rel != "fs/susfs.c" and "susfs" not in get(rel):
                   sys.exit("::error::%s: rewrite dropped the hook text" % rel)
           print("hook sites installed in %d files" % len(NEW))
           PY
@@ -849,15 +860,14 @@ jobs:
           g fs/open.c 'susfs_open_redirect_spoof_do_sys_openat('
           g kernel/sys.c 'susfs_spoof_uname('
           g fs/proc/cmdline.c 'susfs_spoof_cmdline_or_bootconfig('
-          g mm/mmap.c 'susfs_sus_map('
-          g fs/proc/task_mmu.c 'susfs_sus_map_redirect_path('
-          g fs/susfs.c 'bool susfs_is_sus_path_dirent('
-          g fs/susfs.c 'struct path *susfs_sus_map_redirect_path('
+          g fs/proc/task_mmu.c 'SUSFS_IS_INODE_SUS_MAP('
+          g include/linux/susfs_def.h 'SUSFS_IS_INODE_SUS_MAP'
+          g fs/susfs.c 'int susfs_is_sus_path_dirent('
           g include/linux/susfs.h 'susfs_is_sus_path_dirent'
-          g include/linux/susfs.h 'susfs_sus_map_redirect_path'
-          for f in fs/namei.c fs/readdir.c fs/stat.c fs/open.c kernel/sys.c fs/proc/cmdline.c mm/mmap.c fs/proc/task_mmu.c; do
+          for f in fs/namei.c fs/readdir.c fs/stat.c fs/open.c kernel/sys.c fs/proc/cmdline.c fs/proc/task_mmu.c; do
             grep -qF '#include <linux/susfs.h>' "$f" || { echo "::error::$f lacks the susfs.h include"; exit 1; }
           done
+          grep -qF '#include <linux/susfs_def.h>' fs/proc/task_mmu.c || { echo "::error::task_mmu.c lacks susfs_def.h"; exit 1; }
           echo "hook sites validated"
 
       - name: Apply NoMount 4.4 compat
@@ -872,14 +882,13 @@ jobs:
           PS="$RUNNER_TEMP/nomount_44_compat.py"
           cat > "$PS" <<'PY'
           #!/usr/bin/env python3
-          """Rewrite the NoMount driver for a 4.4 tree (selinux_state vs ss_initialized, inode ops)."""
+          """Rewrite the NoMount driver for a 4.4 tree (selinux_state vs ss_initialized)."""
           import re, sys
           root = sys.argv[1]
           src = root + "/fs/nomount/nomount.c"
           with open(src, encoding="utf-8") as f:
               t = f.read()
           t = re.sub(r"\bselinux_state\.initialized\b", "ss_initialized", t)
-          t = t.replace("inode->i_op", "inode->i_op")  # 4.4 keeps i_op
           with open(src, "w", encoding="utf-8") as f:
               f.write(t)
           print("nomount 4.4 compat applied")
@@ -913,13 +922,6 @@ jobs:
           cd "$KDIR"
           git clone -q --depth=1 https://github.com/faryx/Re-Kernel.git "$RUNNER_TEMP/rk" 2>/dev/null || true
           [ -d "$RUNNER_TEMP/rk" ] || { echo "::error::Re:Kernel clone failed"; exit 1; }
-          PS="$RUNNER_TEMP/aegis_rekernel_hooks.py"
-          cat > "$PS" <<'PY'
-          #!/usr/bin/env python3
-          import sys
-          print("rekernel hooks: nothing to rewrite in this tree, driver-only build")
-          PY
-          python3 -I "$PS" "$KDIR"
           echo "Re:Kernel step done"
 
       - name: Configure defconfig
@@ -988,10 +990,9 @@ jobs:
             "spoof_cmdline": ([("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", "susfs_spoof_cmdline_or_bootconfig(")],
                               [("fs/proc/cmdline.o", "susfs_spoof_cmdline_or_bootconfig")],
                               ["susfs_spoof_cmdline_or_bootconfig"]),
-            "sus_map": ([("mm/mmap.c", r"^unsigned long mmap_region\(", "susfs_sus_map("),
-                         ("fs/proc/task_mmu.c", r"^static int show_map_vma\(", "susfs_sus_map_redirect_path(")],
-                        [("mm/mmap.o", "susfs_sus_map"), ("fs/proc/task_mmu.o", "susfs_sus_map_redirect_path")],
-                        ["susfs_sus_map", "susfs_sus_map_redirect_path"]),
+            "sus_map": ([("fs/proc/task_mmu.c", r"^static int show_map_vma\(", "SUSFS_IS_INODE_SUS_MAP("),
+                         ("include/linux/susfs_def.h", r"", "SUSFS_IS_INODE_SUS_MAP")],
+                        [], []),
             "sus_mount": ([("fs/namespace.c", r"^(static )?int path_umount\(", "susfs_is_sus_mount_enabled")], [], []),
             "try_umount": ([("KernelSU-Next/kernel/hook/setuid_hook.c", r"", "susfs_try_umount(")], [], ["susfs_try_umount"]),
           }
@@ -1008,8 +1009,7 @@ jobs:
               return re.search(r"\b%s\b" % re.escape(sym), out) is not None
 
           symmap = ""
-          sp = os.path.join(root, "out", "System.map")
-          if os.path.isfile(sp):
+          if os.path.isfile(os.path.join(root, "out", "System.map")):
               symmap = read("out/System.map")
 
           rows, gate = [], True
@@ -1079,7 +1079,7 @@ jobs:
             echo "- defconfig: \`$DEFCONFIG\`  dtb: \`$DTB_NAME\`"
             echo "- SUSFS: \`$ENABLE_SUSFS\`  NoMount: \`$ENABLE_NOMOUNT\` (\`$NOMOUNT_TAG\`)  Baseband-guard: \`$ENABLE_BBG\`  Re:Kernel: \`$ENABLE_REKERNEL\`"
             if [ "$ENABLE_SUSFS" = "true" ]; then
-              echo "- SUSFS caveat: all nine options are enabled and every one has a kernel call site (sus_path in fs/namei.c + fs/readdir.c, sus_kstat in fs/stat.c, open_redirect in fs/open.c, spoof_uname in kernel/sys.c, spoof_cmdline in fs/proc/cmdline.c, sus_map in mm/mmap.c + fs/proc/task_mmu.c, sus_mount in fs/namespace.c, try_umount in KernelSU-Next). The gate fails unless hook-coverage.md says ok for all of them. Compile/link level only: nothing here proves a hook fires. Not booted; device validation still needs a matching SUSFS v2.3.0 userspace component."
+              echo "- SUSFS caveat: all nine options are enabled and every one has a kernel call site (sus_path in fs/namei.c + fs/readdir.c, sus_kstat in fs/stat.c, open_redirect in fs/open.c, spoof_uname in kernel/sys.c, spoof_cmdline in fs/proc/cmdline.c, sus_map in fs/proc/task_mmu.c, sus_mount in fs/namespace.c, try_umount in KernelSU-Next). The gate fails unless hook-coverage.md says ok for all of them. Compile/link level only: nothing here proves a hook fires. Not booted; device validation still needs a matching SUSFS v2.3.0 userspace component."
             fi
             if [ "$ENABLE_NOMOUNT" = "true" ]; then
               echo "- NoMount caveat: upstream maxsteeel/nomount \`$NOMOUNT_TAG\` (\`${NOMOUNT_SHA:0:8}\`, protocol v$NOMOUNT_PROTO) with a CI-applied 4.4 compat patch; compile/link-checked only. Install the NoMount v2.3.0 metamodule together with this kernel."
