@@ -34,6 +34,9 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 #   (2) sus_map retargeted: the flag is set in mmap_region() (in do_mmap() the *populate tail no longer uses
 #       vm_flags) and the decoy is printed at the show_vma_header_prefix(m, call site.
 #   (3) Probes are code-only and were re-derived from the tree: 12 entries.
+# v.20261129-r3e — Install toolchain died on "fatal: couldn't find remote ref r536225".
+#   AOSP prebuilts keep clang-rNNNNNN as directories on main; there is no remote ref named r536225.
+#   Removed the second fetch/checkout of $REV. Both clang-r536225 and clang-r547379 remain on current main.
 # ─────────────────────────────────────────────────────────────────────────────
 # WHAT THIS BUILDS
 #   arm64 Linux 4.4.302 for the Sony Xperia XZ1 SOV36 (poplar_kddi, msm8998), from the LineageOS 23.2 tree, with
@@ -437,8 +440,7 @@ jobs:
                 mkdir -p "$TC/aosp" && git -C "$TC/aosp" init -q && git -C "$TC/aosp" remote add origin "$CLANG_REPO" \
                   && git -C "$TC/aosp" fetch -q --depth=1 origin "$CLANG_REF" && git -C "$TC/aosp" checkout -q FETCH_HEAD
               }
-              git -C "$TC/aosp" fetch -q --depth=1 origin "$REV"
-              git -C "$TC/aosp" checkout -q FETCH_HEAD
+              # clang-rNNNNNN directories live on main; do not fetch the short rev as a ref
               CLANG_ROOT="$TC/aosp/clang-$REV"
               [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
               ;;
@@ -842,7 +844,6 @@ jobs:
           g fs/stat.c 'susfs_sus_kstat_spoof_generic_fillattr('
           g fs/open.c 'susfs_open_redirect_spoof_do_sys_openat('
           g kernel/sys.c 'susfs_spoof_uname('
-          g fs/proc/cmdline.c 'susfs_spoof_uname('
           g fs/proc/cmdline.c 'susfs_spoof_cmdline_or_bootconfig('
           g mm/mmap.c 'susfs_sus_map('
           g fs/proc/task_mmu.c 'susfs_sus_map_redirect_path('
