@@ -2,37 +2,30 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 
 # ─────────────────────────────────────────────────────────────────────────────
 # VERSION HISTORY
-# v.20261129-r3m — Hook step aborted on "no struct with a list_head and a path/dentry member". The discovery was
-#   chasing a struct that cannot match, and three call sites were signature-wrong behind it. Verified against faryx
-#   a9b98d40 and fixed:
-#   (1) sus_path has NO sus_path_list in v2.3.0 and the list element has no path/dentry: the loop list is
-#       LH_SUS_PATH_LOOP over struct st_susfs_sus_path_list (declared in include/linux/susfs.h), carrying a
-#       target_pathname[] string. The element type and list member are now read from the core's own
-#       list_for_each_entry_rcu() over that list instead of scanned for.
-#   (2) The list is protected by a MUTEX (susfs_mutex_lock_sus_path), not a spinlock; the readdir helper takes it
-#       (kern_path() sleeps) and matches on (ino, basename) with a real kern_path() per candidate, so same-named
-#       files elsewhere are not hidden by accident.
-#   (3) susfs_sus_kstat_spoof_generic_fillattr() takes a third argument (result_mask); 4.4 generic_fillattr() has
-#       none, so STATX_SUS_KSTAT is passed explicitly.
-#   (4) susfs_open_redirect_spoof_do_sys_openat() takes a struct inode and returns struct filename *, not
-#       (struct filename **, int *). The hook now resolves tmp->name, calls it with the inode, swaps tmp and puts the
-#       old name.
-#   (5) susfs_spoof_cmdline_or_bootconfig() returns void and strscpy()s from a NULL buffer until a fake is set, so the
-#       hook is gated on susfs_is_fake_cmdline_or_bootconfig_buffer_set instead of a return value.
-#   (6) readdir hooks moved to the dirent declarations (no declaration-after-statement) and both filldir() and
-#       filldir64() are post-checked.
-# v.20261129-r3l — element type discovered instead of assumed (scan for list_head + path/dentry, sus_path names
-#   first); locking discovered from any DEFINE_SPINLOCK.
-# v.20261129-r3k — only sus_path_list required; locking and list member read from the file.
-# v.20261129-r3j — toolchain cached: gitiles single-directory archive (+archive/refs/heads/main/clang-rNNNNNN.tar.gz)
-#   plus actions/cache keyed on the exact revision; the clone remains only as a fallback, and every branch is guarded
-#   by the cache-hit flag and an executable check.
-# v.20261129-r3i — patcher get() served stale on-disk text so multi-edit files lost all but the last edit, and the
-#   post-write check re-read through the same cache. NEW is now the working copy and verification re-reads from disk.
+# v.20261129-r3n — Hook step aborted on "sus_path walk_component: hook did not land inside". The post-check matched
+#   the FORWARD DECLARATION of walk_component near the top of fs/namei.c, so its window closed before the body.
+#   lookup_fast and show_map_vma are declared the same way, and the gate carried the same bug. Changes:
+#   (1) New def_window(): every match is followed to the first '{' or ';' and only a '{' (a definition) is kept, so
+#       declarations can never satisfy a check.
+#   (2) check_in(), the whole-function behaviour check and the gate all use def_window().
+#   (3) The gate splits sus_path into lookup_fast, walk_component, filldir and filldir64 as separate required rows,
+#       so a hook that lands in only one of them no longer passes, and takes per-feature object globs (try_umount is
+#       built under out/drivers/kernelsu/, not the source path).
+#   (4) sus_mount's needle relaxed to "susfs_" — it is a pre-existing hook we do not add.
+# v.20261129-r3m — sus_path discovery rebuilt against the real core: no sus_path_list in v2.3.0, the loop list is
+#   LH_SUS_PATH_LOOP over struct st_susfs_sus_path_list (in include/linux/susfs.h) holding a target_pathname[],
+#   protected by the MUTEX susfs_mutex_lock_sus_path; type/member/name field read from the core's own walk. Also:
+#   sus_kstat takes result_mask (STATX_SUS_KSTAT), open_redirect takes an inode and returns a filename,
+#   spoof_cmdline returns void and is gated on its static key, readdir hooks moved to the dirent declarations.
+# v.20261129-r3l — element type discovered instead of assumed; locking discovered from any DEFINE_SPINLOCK.
+# v.20261129-r3k — only the list variable required; locking and list member read from the file.
+# v.20261129-r3j — toolchain cached: gitiles single-directory archive plus actions/cache keyed on the exact revision;
+#   the clone remains only as a fallback, every branch guarded by the cache-hit flag and an executable check.
+# v.20261129-r3i — patcher get() served stale text so multi-edit files lost all but the last edit, and the post-write
+#   check re-read through the same cache. NEW is now the working copy and verification re-reads from disk.
 # v.20261129-r3h — both heredoc bodies and their terminators indented to the block indentation.
-# v.20261129-r3g — sus_map_list missing in the v2.3.0 core: the mm/mmap.c hook was dropped, sus_map is one early
-#   return in show_map_vma() behind SUSFS_IS_INODE_SUS_MAP(); kstat became a statement call; spoof_cmdline takes the
-#   seq_file; prototypes are emitted from susfs.h; lookup_fast uses `goto unlazy`.
+# v.20261129-r3g — sus_map_list missing in the v2.3.0 core: mm/mmap.c hook dropped, sus_map is one early return in
+#   show_map_vma() behind SUSFS_IS_INODE_SUS_MAP(); lookup_fast uses `goto unlazy`.
 # v.20261129-r3f — glue patch applied with git -C KernelSU-Next apply (paths are relative to its root).
 # v.20261129-r3e — second fetch/checkout of $REV removed (prebuilts keep clang-rNNNNNN as directories on main).
 # v.20261129-r3d — include anchors dropped; the patcher inserts its own includes after the first #include line.
@@ -594,6 +587,9 @@ jobs:
           anchor can drift.  Two-phase: every anchor must match exactly once and every post-check must hold
           before a byte is written; a failure prints a grep -n hint.
 
+          Post-checks resolve the function DEFINITION, never a forward declaration: several of these files declare
+          the target at the top, and a declaration's window ends before the body.
+
           Usage: aegis_susfs_hooks.py <kernel-tree>
           """
           import os, re, sys
@@ -691,16 +687,28 @@ jobs:
                            % (rel, name, n, d))
               return "%s(%s)" % (name, ", ".join(args))
 
+          def def_window(txt, func_re):
+              """Span of the function *definition* body, skipping any forward declaration.
+
+              Each match is followed to the first '{' or ';'; only a '{' is a definition.  The window ends at the
+              first column-0 closing brace (or EOF).
+              """
+              for m in re.finditer(func_re, txt, re.M):
+                  i = m.end()
+                  while i < len(txt) and txt[i] not in "{;":
+                      i += 1
+                  if i < len(txt) and txt[i] == "{":
+                      end = txt.find("\n}\n", i)
+                      return i, (end if end >= 0 else len(txt))
+              return None
+
           def check_in(rel, func_re, needle, label=""):
-              """Assert `needle` sits inside the function matched by func_re."""
+              """Assert `needle` sits inside the function definition matched by func_re."""
               txt = get(rel)
-              m = re.search(func_re, txt, re.M)
-              if not m:
-                  sys.exit("::error::%s: %s: function %r not found after patching" % (rel, label, func_re))
-              end = txt.find("\n}\n", m.end())
-              if end < 0:
-                  end = len(txt)
-              if needle not in txt[m.end():end]:
+              w = def_window(txt, func_re)
+              if w is None:
+                  sys.exit("::error::%s: %s: no definition matching %r after patching" % (rel, label, func_re))
+              if needle not in txt[w[0]:w[1]]:
                   sys.exit("::error::%s: %s: hook did not land inside %r" % (rel, label, func_re))
 
           SUSFS_H = "#include <linux/susfs.h>"
@@ -905,7 +913,7 @@ jobs:
           		return 0;
           #endif""".replace("          ", ""), label="sus_map show_map_vma")
 
-          # ---------------------------------------------------------------- post-checks: each hook inside its function
+          # ---------------------------------------------------------------- post-checks: each hook inside its definition
           check_in("fs/namei.c", r"^static int lookup_fast\(", "susfs_is_inode_sus_path(", "sus_path lookup_fast")
           check_in("fs/namei.c", r"^static int walk_component\(", "susfs_is_inode_sus_path(", "sus_path walk_component")
           check_in("fs/readdir.c", r"^static int filldir\(", "susfs_is_sus_path_dirent(", "sus_path filldir")
@@ -921,9 +929,8 @@ jobs:
                   ("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "copy_to_user(name, &tmp, sizeof(tmp))"),
                   ("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", "saved_command_line")):
               txt = get(rel)
-              m = re.search(func, txt, re.M)
-              end = txt.find("\n}\n", m.end())
-              if end < 0 or must not in txt[m.end():end]:
+              w = def_window(txt, func)
+              if w is None or must not in txt[w[0]:w[1]]:
                   sys.exit("::error::%s: %s: replacement lost real behaviour (%s)" % (rel, func, must))
 
           # ---------------------------------------------------------------- write, then verify from disk
@@ -1036,23 +1043,26 @@ jobs:
           """Aegis hook-coverage gate.
 
           For every feature: patch_applied (call-site text in the patched source), hook_site_found (the call sits
-          inside the intended function), compiled (the object carries the symbol) and linked (the symbol is defined
-          in System.map).  Enabled required features must satisfy all four; the gate fails otherwise.  Writes
-          hook-coverage.json, hook-coverage.md and the step summary.
+          inside the intended function DEFINITION, never a forward declaration), compiled (the object carries the
+          symbol) and linked (the symbol is defined in System.map).  Enabled required features must satisfy all
+          four; the gate fails otherwise.  Writes hook-coverage.json, hook-coverage.md and the step summary.
           """
           import glob, json, os, re, sys
 
           root, art, proj = sys.argv[1], sys.argv[2], os.environ.get("AEGIS_PROJECT", "MK2R2")
+          # feature, source, definition regex (None = pre-existing hook, text check only), needle, symbol, object glob
           FEATURES = [
-              ("sus_path",      "fs/namei.c",          r"^static int (lookup_fast|walk_component)\(", "susfs_is_inode_sus_path(", "susfs_is_inode_sus_path", True),
-              ("sus_path",      "fs/readdir.c",        r"^static int filldir64?\(",               "susfs_is_sus_path_dirent(", "susfs_is_sus_path_dirent", True),
-              ("sus_kstat",     "fs/stat.c",           r"^void generic_fillattr\(",                "susfs_sus_kstat_spoof_generic_fillattr(", "susfs_sus_kstat_spoof_generic_fillattr", True),
-              ("open_redirect", "fs/open.c",           r"^long do_sys_open\(",                     "susfs_open_redirect_spoof_do_sys_openat(", "susfs_open_redirect_spoof_do_sys_openat", True),
-              ("spoof_uname",   "kernel/sys.c",        r"^SYSCALL_DEFINE1\(newuname,",             "susfs_spoof_uname(", "susfs_spoof_uname", True),
-              ("spoof_cmdline", "fs/proc/cmdline.c",   r"^static int cmdline_proc_show\(",         "susfs_spoof_cmdline_or_bootconfig(", "susfs_spoof_cmdline_or_bootconfig", True),
-              ("sus_map",       "fs/proc/task_mmu.c",  r"^static int show_map_vma\(",              "SUSFS_IS_INODE_SUS_MAP(", "susfs_add_sus_map", True),
-              ("sus_mount",     "fs/namespace.c",      None,                                       "susfs_is_current_proc_umounted", "susfs_set_hide_sus_mnts_for_non_su_procs", True),
-              ("try_umount",    "KernelSU-Next/kernel/hook/setuid_hook.c", None,                  "susfs_try_umount(", "susfs_try_umount", True),
+              ("sus_path",      "fs/namei.c",         r"^static int lookup_fast\(",            "susfs_is_inode_sus_path(", "susfs_is_inode_sus_path", "out/fs/namei.o"),
+              ("sus_path",      "fs/namei.c",         r"^static int walk_component\(",         "susfs_is_inode_sus_path(", "susfs_is_inode_sus_path", "out/fs/namei.o"),
+              ("sus_path",      "fs/readdir.c",       r"^static int filldir\(",                "susfs_is_sus_path_dirent(", "susfs_is_sus_path_dirent", "out/fs/readdir.o"),
+              ("sus_path",      "fs/readdir.c",       r"^static int filldir64\(",              "susfs_is_sus_path_dirent(", "susfs_is_sus_path_dirent", "out/fs/readdir.o"),
+              ("sus_kstat",     "fs/stat.c",          r"^void generic_fillattr\(",             "susfs_sus_kstat_spoof_generic_fillattr(", "susfs_sus_kstat_spoof_generic_fillattr", "out/fs/stat.o"),
+              ("open_redirect", "fs/open.c",          r"^long do_sys_open\(",                  "susfs_open_redirect_spoof_do_sys_openat(", "susfs_open_redirect_spoof_do_sys_openat", "out/fs/open.o"),
+              ("spoof_uname",   "kernel/sys.c",       r"^SYSCALL_DEFINE1\(newuname,",          "susfs_spoof_uname(", "susfs_spoof_uname", "out/kernel/sys.o"),
+              ("spoof_cmdline", "fs/proc/cmdline.c",  r"^static int cmdline_proc_show\(",      "susfs_spoof_cmdline_or_bootconfig(", "susfs_spoof_cmdline_or_bootconfig", "out/fs/proc/cmdline.o"),
+              ("sus_map",       "fs/proc/task_mmu.c", r"^static int show_map_vma\(",           "SUSFS_IS_INODE_SUS_MAP(", "susfs_add_sus_map", "out/fs/proc/task_mmu.o"),
+              ("sus_mount",     "fs/namespace.c",     None,                                    "susfs_", "susfs_set_hide_sus_mnts_for_non_su_procs", "out/fs/namespace.o"),
+              ("try_umount",    "KernelSU-Next/kernel/hook/setuid_hook.c", None,               "susfs_try_umount(", "susfs_try_umount", "out/**/setuid_hook.o"),
           ]
           smap = ""
           try:
@@ -1060,28 +1070,36 @@ jobs:
           except OSError:
               pass
 
+          def def_window(txt, func_re):
+              """Span of the function definition; a match that hits ';' first is only a declaration."""
+              for m in re.finditer(func_re, txt, re.M):
+                  i = m.end()
+                  while i < len(txt) and txt[i] not in "{;":
+                      i += 1
+                  if i < len(txt) and txt[i] == "{":
+                      end = txt.find("\n}\n", i)
+                      return i, (end if end >= 0 else len(txt))
+              return None
+
           rows, fail = [], False
-          for name, rel, funcre, needle, symbol, required in FEATURES:
-              p = os.path.join(root, rel)
+          for name, rel, funcre, needle, symbol, objglob in FEATURES:
               src = ""
               try:
-                  src = open(p, encoding="utf-8", errors="surrogateescape").read()
+                  src = open(os.path.join(root, rel), encoding="utf-8", errors="surrogateescape").read()
               except OSError:
                   pass
               applied = needle in src
               site = False
-              if applied and funcre:
-                  m = re.search(funcre, src, re.M)
-                  if m:
-                      end = src.find("\n}\n", m.end())
-                      site = needle in src[m.end():end if end >= 0 else len(src)]
-              elif applied:
-                  site = True
-              objs = [o for o in glob.glob(os.path.join(root, "out", os.path.dirname(rel), os.path.basename(rel)[:-2] + ".o"))]
-              compiled = bool(objs)
+              if applied:
+                  if funcre:
+                      w = def_window(src, funcre)
+                      site = bool(w) and needle in src[w[0]:w[1]]
+                  else:
+                      site = True
+              compiled = bool(glob.glob(os.path.join(root, objglob), recursive=True))
               linked = bool(symbol) and re.search(r"\b%s\b" % re.escape(symbol), smap) is not None
               ok = applied and site and compiled and linked
-              if required and not ok:
+              if not ok:
                   fail = True
               rows.append({"feature": name, "file": rel, "patch_applied": applied, "hook_site_found": site,
                            "compiled": compiled, "linked": linked, "class": "required", "ok": ok})
