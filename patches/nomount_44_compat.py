@@ -1,14 +1,30 @@
 #!/usr/bin/env python3
-"""Rewrite the NoMount driver for a 4.4 tree (selinux_state vs ss_initialized, inode ops)."""
+"""NoMount -> 4.4 tree compat. Only rewrites what the tree actually needs; reports counts; fails loudly."""
+import os
 import re
 import sys
 
 root = sys.argv[1]
-src = root + "/fs/nomount/nomount.c"
+src = os.path.join(root, "fs/nomount/nomount.c")
 with open(src, encoding="utf-8") as f:
     t = f.read()
-t = re.sub(r"\bselinux_state\.initialized\b", "ss_initialized", t)
-t = t.replace("inode->i_op", "inode->i_op")
+
+
+def tree_has(rel, pat):
+    p = os.path.join(root, rel)
+    if not os.path.isfile(p):
+        return False
+    with open(p, encoding="utf-8", errors="replace") as f:
+        return re.search(pat, f.read()) is not None
+
+
+has_state = tree_has("security/selinux/include/security.h", r"\bstruct selinux_state\b")
+n = 0
+if not has_state:
+    t, n = re.subn(r"\bselinux_state\.initialized\b", "ss_initialized", t)
+    if re.search(r"\bselinux_state\b", t):
+        sys.exit("nomount-compat: tree has no struct selinux_state but nomount.c still references it")
+
 with open(src, "w", encoding="utf-8") as f:
     f.write(t)
-print("nomount 4.4 compat applied")
+print("nomount-compat: tree_has_selinux_state=%s, ss_initialized rewrites=%d" % (has_state, n))
