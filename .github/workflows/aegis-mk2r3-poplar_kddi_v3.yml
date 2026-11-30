@@ -34,20 +34,26 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 #     tiann/KernelSU#3632  — upstream's own fix: detect the seccomp_filter_release() variant at init
 #   Not the DTS, not the compiler, not SUSFS, not the manager. Swapping managers will not fix it.
 #
-# FIX (two edits to the KernelSU-Next submodule, exact-anchor, asserted afterwards)
-#   1. policy/app_profile.c        undef the flag below 4.9 so disable_seccomp() compiles its legacy
-#                                  put_seccomp_filter() path, and zero filter_count (upstream #2708) so
-#                                  TSYNC bookkeeping cannot go stale.
+# FIX (three edits to the KernelSU-Next submodule, exact-anchor, asserted afterwards)
+#   1. policy/app_profile.c        add #include <linux/atomic.h>; undef the flag below 4.9 so
+#                                  disable_seccomp() compiles its legacy put_seccomp_filter() path, and
+#                                  zero filter_count (upstream #2708) so TSYNC bookkeeping cannot go stale.
 #   2. runtime/ksud_integration.c  re-assert the disable on every exec by a manager process, before the
 #                                  exec happens, so a filter re-armed by zygote after setresuid cannot
 #                                  survive into libksud.so. The GKI execveat hook already does this; the
 #                                  manual-hook path in this fork had no equivalent. Idempotent.
-#   Plus manager/throne_tracker.c returning early while ksu_cred is NULL, which removes the ENOKEY scan
-#   at t=25s ("open /data/system/packages.list failed: -126") and the duplicate rescan at t=48s.
+#   3. manager/throne_tracker.c    return early while ksu_cred is NULL, spliced strictly BETWEEN the
+#                                  function's opening brace and its mutex_lock() call (not after it) —
+#                                  removes the ENOKEY scan at t=25s and the duplicate rescan at t=48s.
 #
 #   All three live in patches/ksun_seccomp_44.py, not inline, because a heredoc terminator cannot carry
 #   leading spaces and a column-0 line ends a YAML block scalar. patches/aegis_susfs_hooks.py,
 #   patches/nomount_44_compat.py and patches/aegis_gate.py were moved out for the same reason.
+#
+#   The patcher loads each file ONCE and threads edits through one in-memory string before a single
+#   write per file. An earlier revision re-read each file from disk per edit and wrote all pending
+#   versions at the end, so a file touched twice (app_profile.c, ksud_integration.c) silently lost its
+#   first edit to the second write. Fixed.
 #
 # ACCEPTANCE TEST ON DEVICE — the only thing that proves it
 #     su -c 'grep Seccomp: /proc/$(pidof <manager>)/status'   -> must print "Seccomp:        0"
@@ -68,12 +74,30 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 #   Repackaging with your own key requires updating KSU_NEXT_MANAGER_SIZE and KSU_NEXT_MANAGER_HASH in
 #   the same commit or is_manager_apk() rejects the APK.
 #
+# TOOLCHAIN (aosp/aosp19)
+#   clang-$REV is a directory name inside googlesource's platform/prebuilts/clang/host/linux-x86 repo,
+#   not a git ref — "git fetch origin r536225" fails with "couldn't find remote ref r536225" because
+#   that string was never a tag or branch. Fixed by fetching only that one directory as a tarball via
+#   gitiles' +archive endpoint (no clone of the whole multi-revision repo), downloaded with aria2c's
+#   multi-connection split for speed, falling back to curl if aria2c is unavailable. A non-gzip response
+#   (e.g. a 404 HTML page) is caught by a magic-byte check before extraction, so a missing revision at
+#   the given ref fails fast and legibly instead of silently producing a broken toolchain.
+#
 # NOT PROVEN HERE
 #   Clang, the link and the boot. Everything is patch-apply and static evidence; the gate is a
 #   source/object/symbol grep, not a runtime test.
 # ================================================================================================
 
 # VERSION HISTORY
+# v.20261201-mk2r3c — toolchain fix: aosp/aosp19 no longer does "git fetch origin $REV" (REV is a
+#   directory name, not a ref — caused "couldn't find remote ref r536225"). Now fetches clang-$REV as a
+#   single tarball via gitiles +archive, pulled with aria2c (16-way split) with a curl fallback, and
+#   validated by gzip magic bytes before extraction.
+# v.20261201-mk2r3b — seccomp patcher rewritten to load/edit/write each file exactly once (previous
+#   version re-read from disk per edit-call and the second write silently discarded the first edit to
+#   app_profile.c and ksud_integration.c). throne_tracker.c cred-guard anchor rewritten as a two-group
+#   regex so the guard is spliced strictly between the function's opening brace and its mutex_lock()
+#   call, matching what the verification awk window actually scans.
 # v.20261130-mk2r3 — runtime fix: manager SIGSYS on reboot (syscall 142), handshake never completes.
 #   /proc/<pid>/status reported Seccomp: 2 for the crowned manager although setresuid(0 -> 10222) fired
 #   on every launch, so the manager branch WAS taken and disable_seccomp() alone was ineffective.
@@ -85,8 +109,8 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 #   ksu_cred; new "Verify seccomp bypass" step; KSU_VERSION_OVERRIDE pinned to 33317; new
 #   ksu_manager_package input feeding KSU_MANAGER_PACKAGE; AEGIS_PROJECT bumped to MK2R3.
 #   Inline heredocs replaced by patches/*.py so the file is valid YAML; anchors are regexes with [ \t]*
-#   so they survive the mixed tab/space style; no sha256 pin on the patcher (the four post-patch greps
-#   and the Verify step cover it).
+#   so they survive the mixed tab/space style; no sha256 pin on the patcher (the post-patch greps and
+#   the Verify step cover it).
 #   Patch-apply evidence only, not booted.
 # v.20261122-mk2r2 — SUSFS v2.3.0 subset + glue, NoMount 4.4 compat, BBG, Re:Kernel, hook gate.
 
@@ -105,7 +129,7 @@ on:
           - weebx
           - zyc_stable
       clang_rev:
-        description: 'Clang revision for toolchain=aosp (rNNNNNN); empty = CLANG20_REV'
+        description: 'Clang revision for toolchain=aosp(19) (rNNNNNN); empty = CLANG20_REV/CLANG19_REV'
         required: false
         default: ''
         type: string
@@ -277,8 +301,12 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$IN_TOOLCHAIN" =~ ^(aosp|aosp19|neutron19|weebx|zyc_stable)$ ]] || { echo "::error::bad toolchain '$IN_TOOLCHAIN'"; exit 1; }
-          if [ "$IN_TOOLCHAIN" = "aosp" ] && [ -n "$CLANG_REV_INPUT" ]; then
-            [[ "$CLANG_REV_INPUT" =~ ^r[0-9]+[a-z]?$ ]] || { echo "::error::clang_rev must look like r547379 (got '$CLANG_REV_INPUT')"; exit 1; }
+          if [ "$IN_TOOLCHAIN" = "aosp" ] || [ "$IN_TOOLCHAIN" = "aosp19" ]; then
+            if [ -n "$CLANG_REV_INPUT" ]; then
+              [[ "$CLANG_REV_INPUT" =~ ^r[0-9]+[a-z]?$ ]] || { echo "::error::clang_rev must look like r547379 (got '$CLANG_REV_INPUT')"; exit 1; }
+            fi
+          elif [ -n "$CLANG_REV_INPUT" ]; then
+            echo "::notice::clang_rev ignored (toolchain=$IN_TOOLCHAIN)"
           fi
           [[ "$IN_BUILD_USER" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad build_user '$IN_BUILD_USER'"; exit 1; }
           [[ "$IN_BUILD_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad build_host '$IN_BUILD_HOST'"; exit 1; }
@@ -291,9 +319,6 @@ jobs:
             fi
           fi
 
-          if [ "$IN_TOOLCHAIN" != "aosp" ] && [ -n "$CLANG_REV_INPUT" ]; then
-            echo "::notice::clang_rev ignored (toolchain=$IN_TOOLCHAIN)"
-          fi
           if [ "$ENABLE_SUSFS" = "true" ] && [ "$ENABLE_KSUN" != "true" ]; then
             echo "::error::enable_susfs=true requires enable_ksun=true (SUSFS is driven by KernelSU-Next)"; exit 1
           fi
@@ -572,14 +597,37 @@ jobs:
               if [ -z "$REV" ]; then
                 if [ "$IN_TOOLCHAIN" = "aosp19" ]; then REV="$CLANG19_REV"; else REV="$CLANG20_REV"; fi
               fi
-              git clone -q --depth=1 -b "$CLANG_REF" "$CLANG_REPO" "$TC/aosp" 2>/dev/null || {
-                mkdir -p "$TC/aosp" && git -C "$TC/aosp" init -q && git -C "$TC/aosp" remote add origin "$CLANG_REPO" \
-                  && git -C "$TC/aosp" fetch -q --depth=1 origin "$CLANG_REF" && git -C "$TC/aosp" checkout -q FETCH_HEAD
-              }
-              git -C "$TC/aosp" fetch -q --depth=1 origin "$REV"
-              git -C "$TC/aosp" checkout -q FETCH_HEAD
+              [[ "$REV" =~ ^r[0-9]+[a-z]?$ ]] || { echo "::error::bad clang revision '$REV'"; exit 1; }
+
+              # clang-$REV is a directory name inside the prebuilts repo, not a git ref -- there is no
+              # tag/branch literally called "r536225", so a plain "git fetch origin $REV" fails with
+              # "couldn't find remote ref". Fetch only that directory as a tarball via gitiles' +archive
+              # endpoint instead of cloning the whole (large, many-revision) repo, and split the
+              # download across connections with aria2c for speed, falling back to curl if unavailable.
+              ARCHIVE_URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/${CLANG_REF}/clang-${REV}.tar.gz"
+
+              if ! command -v aria2c >/dev/null 2>&1; then
+                sudo apt-get -qq update && sudo apt-get -qq install -y aria2
+              fi
+
+              TARBALL="$TC/clang-${REV}.tar.gz"
+              if command -v aria2c >/dev/null 2>&1; then
+                aria2c -x16 -s16 -k1M -c -o "$(basename "$TARBALL")" -d "$TC" \
+                  --allow-overwrite=true --retry-wait=2 --max-tries=3 \
+                  "$ARCHIVE_URL" \
+                  || { echo "::warning::aria2c failed, falling back to curl"; curl -fSL --retry 3 "$ARCHIVE_URL" -o "$TARBALL"; }
+              else
+                echo "::warning::aria2 not installed, using curl"
+                curl -fSL --retry 3 "$ARCHIVE_URL" -o "$TARBALL"
+              fi
+
+              [ -s "$TARBALL" ] || { echo "::error::clang-$REV tarball is empty or missing — check that clang-$REV exists at $CLANG_REF in the prebuilts repo"; exit 1; }
+              file "$TARBALL" | grep -qi gzip || { echo "::error::$TARBALL is not a gzip tarball (likely a 404/error page) — clang-$REV may not exist at $CLANG_REF"; head -c 300 "$TARBALL"; exit 1; }
+
               CLANG_ROOT="$TC/aosp/clang-$REV"
-              [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
+              mkdir -p "$CLANG_ROOT"
+              tar -xzf "$TARBALL" -C "$CLANG_ROOT"
+              [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang binary missing after extracting clang-$REV"; exit 1; }
               ;;
             neutron19)
               curl -fsSL "$NEUTRON19_URL" -o "$TC/neutron.tar.zst"
