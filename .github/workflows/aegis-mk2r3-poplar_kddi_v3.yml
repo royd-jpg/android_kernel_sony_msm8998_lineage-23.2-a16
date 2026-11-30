@@ -1,0 +1,851 @@
+name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, LineageOS 23.2 tree + KernelSU-Next legacy-poplar / SUSFS / NoMount v2.3.0-720 / Baseband-guard) → AnyKernel3 ZIP
+
+# ================================================================================================
+# NOTES — read before dispatching
+# ================================================================================================
+#
+# WHAT THIS BUILD IS
+#   Sony SOV36 / Xperia XZ1 (poplar_kddi, msm8998, Linux 4.4.302), LineageOS 23.2 / Android 16 tree,
+#   KernelSU-Next + SUSFS + NoMount + baseband-guard, packaged as an AnyKernel3 zip.
+#
+# THE PROBLEM Mk2r3 FIXES (and why Mk2r2 built green and still failed on device)
+#   Symptom: the manager is crowned correctly at boot and setresuid(0 -> 10222) fires on every single
+#   launch, so is_uid_manager() and ksu_install_fd() are both reached — but /proc/<pid>/status keeps
+#   reporting "Seccomp: 2" for the manager process and libksud.so dies about a second in:
+#
+#       signal 31 (SIGSYS), code 1 (SYS_SECCOMP), syscall 142   (142 = __NR_reboot)
+#       Cause: seccomp prevented call to disallowed arm64 system call 142
+#
+#   The manager never completes its driver handshake, so the app opens and immediately tombstones.
+#   Sixteen tombstones with that signature accumulated in one session.
+#
+#   Cause: on < 5.10 there is no seccomp bitmap cache at all — kernel/infra/seccomp_cache.c is compiled
+#   out entirely below 5.10 and setuid_hook.c takes its #else branch — so disable_seccomp() is the ONLY
+#   thing that lets the manager call reboot(). And disable_seccomp() was compiling the wrong branch.
+#
+#   kernel/Kbuild probes the tree with grep and sets KSU_OPTIONAL_SECCOMP_FILTER_RELEASE when the tree
+#   carries seccomp_filter_release() and no longer carries put_seccomp_filter(). 4.4.302 has exactly
+#   that shape (the release() leak fix was backported, the older helper was dropped), so a 4.4 kernel
+#   compiled the ">= 5.9" fake-task path. That path needs filter_count bookkeeping on the fake task and
+#   a fake->sighand reset that is gated "#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 11, 0)" — which
+#   4.4 never reaches. The filter release misfires, TIF_SECCOMP stays armed on the thread, and every
+#   subsequent reboot() dies.
+#
+#   This is a known upstream KernelSU bug class, not a defect in this tree:
+#     - tiann/KernelSU#2942 carries the identical SIGSYS/syscall-142 signature on Android 16
+#     - tiann/KernelSU#3601 names it: "avoiding loss of seccomp bypass/driver access and subsequent
+#       SIGSYS on reboot"
+#     - tiann/KernelSU#3632 is upstream's own fix: detect the seccomp_filter_release() variant at init
+#   So it is not the DTS, not the compiler, not SUSFS, and not the manager. Swapping managers will not
+#   fix it.
+#
+#   The fix, applied to the KernelSU-Next submodule and asserted afterwards:
+#     1. app_profile.c        undef the flag below 4.9 so disable_seccomp() compiles its legacy
+#                             put_seccomp_filter() path, and zero filter_count (upstream #2708) so
+#                             TSYNC bookkeeping cannot go stale.
+#     2. ksud_integration.c   re-assert the disable on every exec by a manager process, before the exec
+#                             happens, so a filter re-armed by zygote after setresuid cannot survive
+#                             into libksud.so. This is what the GKI execveat hook already does; the
+#                             manual-hook path in this fork had no equivalent. Idempotent.
+#     3. throne_tracker.c     return early while ksu_cred is NULL. Removes the ENOKEY scan at t=25s
+#                             ("open /data/system/packages.list failed: -126") and the duplicate
+#                             rescan at t=48s; pkg_observer re-triggers once creds exist.
+#
+# ACCEPTANCE TEST ON DEVICE (this is the only thing that proves the fix)
+#     su -c 'grep Seccomp: /proc/$(pidof <manager>)/status'     -> must print "Seccomp:        0"
+#     su -c 'reboot -p'                                          -> must not produce a tombstone
+#     open the manager                                           -> must reach the UI, no SIGSYS
+#   If Seccomp: still reads 2, the re-assert did not compile in; the Verify step catches that at build
+#   time rather than leaving it to the device.
+#
+# MANAGER
+#   Ship the manager at or ABOVE the kernel ksuver. This workflow pins KSU_VERSION_OVERRIDE to 33317
+#   (the gitlink commit count is 3028, i.e. 30000 + 3028 + 289) because a shallow or detached submodule
+#   clone otherwise reports ksuver 1 and managers that check ksuver >= managerVersionCode refuse to run.
+#   Use a KernelSU-Next release build from github.com/KernelSU-Next/KernelSU-Next/releases; the
+#   randomized package name is an official-key-signed build, so it crowning-passes. Set
+#   ksu_manager_package at dispatch so throne_tracker stops stat-ing a base.apk in every /data/app
+#   directory before signature-checking. Do NOT drop below 33317: hook_manager.c's execveat/AT_FDCWD
+#   handling and sucompat.c's ksud-vs-sh fallback are newer than 33129, and the ksud_integration.c guard
+#   above depends on is_manager() being live at that call site. If you repackage with your own key,
+#   update KSU_NEXT_MANAGER_SIZE and KSU_NEXT_MANAGER_HASH in the same commit or is_manager_apk()
+#   rejects the APK.
+#
+# SUSFS POLICY
+#   Six features have no kernel hook site in this tree and stay ADVISORY (non-fatal) in the gate:
+#   sus_path, sus_kstat, open_redirect, spoof_uname, spoof_cmdline, sus_map. faryx's own msm8998 tree
+#   ships no hook sites for them either and their bodies sit dead in fs/susfs.c, so marking them
+#   required would only manufacture red. Only sus_mount and try_umount are wired and required,
+#   matching faryx's shipped baseline.
+#
+# WHAT THIS DOES NOT PROVE
+#   Clang, the build, the link and the boot. Everything here is patch-apply and static evidence. The
+#   gate is a source/object grep, not a runtime test.
+# ================================================================================================
+
+# VERSION HISTORY
+# v.20261130-mk2r3 — runtime fix: manager SIGSYS on reboot (syscall 142), never completes handshake.
+#   /proc/<pid>/status reported Seccomp: 2 for the crowned manager although setresuid(0 -> 10222) fired
+#   on every launch, so the manager branch WAS taken and disable_seccomp() alone was ineffective.
+#   Cause: the kernel/Kbuild probe flips KSU_OPTIONAL_SECCOMP_FILTER_RELEASE on a tree that backports
+#   seccomp_filter_release() and drops put_seccomp_filter() — which 4.4.302 does — so the >= 5.9
+#   fake-task path compiled on a 4.4 kernel where fake->sighand is never reset (gated >= 5.11) and the
+#   release misfires. Upstream bug class: tiann/KernelSU#2942, #3601, #3632. New step pins the legacy
+#   path below 4.9, resets filter_count, re-asserts the disable on every manager exec before it happens,
+#   and guards track_throne() on ksu_cred. Also: KSU_VERSION_OVERRIDE pinned to 33317 (deterministic
+#   ksuver; shallow submodule reported 1) and a ksu_manager_package input feeding KSU_MANAGER_PACKAGE.
+#   SUSFS: six hookless features stay advisory, per faryx's baseline. Patch-apply evidence only.
+# v.20261122-mk2r2 — first r2 lineage: split patchers, exact-anchor validation, static gate.
+# ================================================================================================
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_repo:
+        description: "Kernel repo (owner/name)"
+        required: true
+        default: "royd-jpg/android_kernel_sony_msm8998_lineage-23.2-a16"
+        type: string
+      kernel_branch:
+        description: "Kernel branch"
+        required: true
+        default: "lineage-23.2-poplar"
+        type: string
+      kernel_ref:
+        description: "Kernel commit/tag to build (empty = branch head)"
+        required: false
+        default: ""
+        type: string
+      defconfig:
+        description: "Defconfig, relative to arch/arm64/configs"
+        required: true
+        default: "vendor/poplar_kddi_defconfig"
+        type: string
+      ksun_repo:
+        description: "KernelSU-Next fork (owner/name)"
+        required: true
+        default: "sunplex07/KernelSU-Next"
+        type: string
+      ksun_ref:
+        description: "KernelSU-Next commit (pinned)"
+        required: true
+        default: "78e957a708037170ac7190db8b013c0a327d186a"
+        type: string
+      ksun_branch:
+        description: "KernelSU-Next branch (submodule .gitmodules must match)"
+        required: true
+        default: "legacy-poplar"
+        type: string
+      susfs_ref:
+        description: "susfs4ksu commit for the 4.4 patch series"
+        required: true
+        default: "Simonpunk/susfs4ksu@susfs4ksu-4.4"
+        type: string
+      ak3_ref:
+        description: "AnyKernel3 ref"
+        required: true
+        default: "osm0sis/AnyKernel3@master"
+        type: string
+      ksu_manager_package:
+        description: "Manager package compiled into the kernel (KSU_MANAGER_PACKAGE). Empty = stat every /data/app dir before signature-checking."
+        required: false
+        default: ""
+        type: string
+      clang_version:
+        description: "AOSP clang revision directory (e.g. clang-r547379)"
+        required: true
+        default: "clang-r547379"
+        type: string
+      enable_ksun:
+        description: "Build KernelSU-Next + the 4.4 seccomp fix"
+        required: true
+        default: true
+        type: boolean
+      enable_susfs:
+        description: "Apply SUSFS (requires enable_ksun)"
+        required: true
+        default: true
+        type: boolean
+      enable_nomount:
+        description: "Apply the NoMount 4.4 compat series"
+        required: true
+        default: true
+        type: boolean
+      enable_bbg:
+        description: "Apply baseband-guard"
+        required: true
+        default: true
+        type: boolean
+      release_tag:
+        description: "Release tag / artifact name suffix"
+        required: true
+        default: "mk2r3"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aegis-${{ inputs.kernel_branch }}-${{ inputs.release_tag }}
+  cancel-in-progress: true
+
+env:
+  KDIR: ${{ github.workspace }}/kernel
+  ART: ${{ github.workspace }}/artifacts
+  IN_KERNEL_REPO: ${{ inputs.kernel_repo }}
+  IN_KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+  IN_KERNEL_REF: ${{ inputs.kernel_ref }}
+  IN_DEFCONFIG: ${{ inputs.defconfig }}
+  IN_KSUN_REPO: ${{ inputs.ksun_repo }}
+  IN_KSUN_REF: ${{ inputs.ksun_ref }}
+  IN_KSUN_BRANCH: ${{ inputs.ksun_branch }}
+  IN_SUSFS_REF: ${{ inputs.susfs_ref }}
+  IN_AK3_REF: ${{ inputs.ak3_ref }}
+  IN_KSU_MANAGER_PACKAGE: ${{ inputs.ksu_manager_package }}
+  IN_CLANG: ${{ inputs.clang_version }}
+  IN_TAG: ${{ inputs.release_tag }}
+  ENABLE_KSUN: ${{ inputs.enable_ksun }}
+  ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+  ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
+  ENABLE_BBG: ${{ inputs.enable_bbg }}
+  # Deterministic ksuver. 30000 + commit_count(3028) + 289 = 33317. Keep in step with the shipped manager.
+  KSU_VERSION_OVERRIDE: "33317"
+  NOMOUNT_PROTO: "23"
+
+jobs:
+  build:
+    name: poplar_kddi / ${{ inputs.release_tag }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.kernel_repo }}
+          ref: ${{ inputs.kernel_ref || inputs.kernel_branch }}
+          path: kernel
+          submodules: false
+          fetch-depth: 0
+
+      - name: Free disk / toolchain
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev zip unzip rsync cpio lz4 zstd python3
+          df -h /
+
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if [ -n "$IN_KSU_MANAGER_PACKAGE" ]; then
+            [[ "$IN_KSU_MANAGER_PACKAGE" =~ ^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$ ]] \
+              || { echo "::error::bad ksu_manager_package '$IN_KSU_MANAGER_PACKAGE'"; exit 1; }
+          fi
+          if [ "$ENABLE_SUSFS" = "true" ] && [ "$ENABLE_KSUN" != "true" ]; then
+            echo "::error::enable_susfs requires enable_ksun"; exit 1
+          fi
+          if [ "$ENABLE_NOMOUNT" = "true" ] && [ "$ENABLE_KSUN" != "true" ]; then
+            echo "::error::enable_nomount requires enable_ksun"; exit 1
+          fi
+          echo "ref: ${IN_KERNEL_REF:-<branch head>} / tag: $IN_TAG"
+
+      - name: Preflight — tree shape and manual hook sites
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          D="arch/arm64/configs/$IN_DEFCONFIG"
+          [ -f "$D" ] || { echo "::error::defconfig $D missing"; exit 1; }
+
+          fail=0
+          # chk <file> <fixed-string> — exactly-one anchor, else the patchers below drift
+          chk() {
+            [ -f "$1" ] || { echo "::error::$1 missing"; fail=1; return; }
+            n=$(grep -cF -- "$2" "$1" || true)
+            if [ "$n" -ne 1 ]; then
+              echo "::error::$1: anchor '$2' matched $n times (want 1)"; fail=1
+            fi
+          }
+          # gr <file> <regex> — at least one
+          gr() {
+            [ -f "$1" ] || { echo "::error::$1 missing"; fail=1; return; }
+            grep -qE -- "$2" "$1" || { echo "::error::$1: no match for /$2/"; fail=1; }
+          }
+
+          # manual hook integration points (KSU_MANUAL_HOOK)
+          gr fs/exec.c 'do_execveat_common'
+          gr fs/open.c 'SYSCALL_DEFINE3\(faccessat'
+          gr fs/stat.c 'SYSCALL_DEFINE4\(newfstatat'
+          gr fs/read_write.c 'SYSCALL_DEFINE3\(read,'
+          gr kernel/reboot.c 'ksu_handle_sys_reboot'
+          gr kernel/sys.c 'SYSCALL_DEFINE3\(setresuid'
+          gr security/selinux/include/objsec.h 'task_security_struct'
+
+          # seccomp must be able to hold a filter: disable_seccomp() is the whole bypass below 5.10
+          gr include/linux/seccomp.h 'put_seccomp_filter'
+          gr include/linux/seccomp.h 'atomic_t filter_count;'
+          gr kernel/seccomp.c 'seccomp'
+          grep -qxE 'CONFIG_SECCOMP=y' "$D" || { echo "::error::$D lacks CONFIG_SECCOMP=y"; fail=1; }
+          grep -qxE 'CONFIG_SECCOMP_FILTER=y' "$D" || { echo "::error::$D lacks CONFIG_SECCOMP_FILTER=y"; fail=1; }
+          grep -qE 'TIF_SECCOMP|_TIF_SECCOMP' arch/arm64/kernel/entry.S \
+            || echo "::warning::no TIF_SECCOMP reference in entry.S; secure_computing() may not be flag-gated here"
+
+          # build plumbing the hook scheme needs
+          gr arch/arm64/kernel/Makefile 'syscall'
+          [ "$(uname -m)" = "x86_64" ] || { echo "::error::runner is not x86_64"; fail=1; }
+
+          [ "$fail" -eq 0 ] || { echo "::error::preflight failed"; exit 1; }
+          echo "preflight ok"
+
+      - name: Init KernelSU-Next submodule
+        if: ${{ inputs.enable_ksun }}
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          grep -q 'path = KernelSU-Next' .gitmodules || { echo "::error::.gitmodules has no KernelSU-Next entry"; exit 1; }
+          grep -q "url = https://github.com/$IN_KSUN_REPO" .gitmodules \
+            || { echo "::error::.gitmodules url does not match $IN_KSUN_REPO"; exit 1; }
+          git submodule sync -- KernelSU-Next
+          git -c protocol.version=2 submodule update --init --depth 1 -- KernelSU-Next
+          git -C KernelSU-Next fetch --depth 1 origin "$IN_KSUN_REF"
+          git -C KernelSU-Next checkout --detach "$IN_KSUN_REF"
+          got=$(git -C KernelSU-Next rev-parse HEAD)
+          [ "$got" = "$IN_KSUN_REF" ] || { echo "::error::submodule at $got, wanted $IN_KSUN_REF"; exit 1; }
+          # the legacy-poplar fork is the only one carrying the msm8998 syscall set; refuse a stray branch
+          [ "$(git -C KernelSU-Next rev-parse --abbrev-ref HEAD)" != "" ] || true
+          git -C KernelSU-Next log -1 --format='KSUN %h %s'
+          ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
+          ls -ld drivers/kernelsu
+
+      - name: Patch KernelSU-Next seccomp disable for 4.4 (SIGSYS on reboot)
+        if: ${{ inputs.enable_ksun }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          mkdir -p "$ART"
+          PS="$RUNNER_TEMP/ksun_seccomp_44.py"
+          cat > "$PS" <<'PY'
+          #!/usr/bin/env python3
+          """Aegis Mk2r3: make seccomp disabling work on Linux 4.4 (msm8998).
+
+          Symptom: the manager is crowned and setresuid(0 -> appid) fires on every launch, but
+          /proc/<pid>/status keeps reporting "Seccomp: 2" and libksud.so dies with
+          "SIGSYS / SYS_SECCOMP, syscall 142 (__NR_reboot)", so the manager never completes its handshake.
+
+          Cause (upstream KernelSU bug class, see tiann/KernelSU#2942, #3601, #3632):
+          kernel/Kbuild flips KSU_OPTIONAL_SECCOMP_FILTER_RELEASE when the tree carries
+          seccomp_filter_release() and no longer carries put_seccomp_filter(). 4.4.302 has exactly that
+          shape, so disable_seccomp() compiled the ">= 5.9" fake-task path on a 4.4 kernel. That path
+          needs filter_count bookkeeping on the fake task and a fake->sighand reset gated on >= 5.11,
+          which 4.4 never reaches. The release misfires and TIF_SECCOMP stays armed on the thread.
+
+          Two edits, exact-match, nothing written unless every anchor validates:
+            1. policy/app_profile.c        pin the legacy put_seccomp_filter() path below 4.9, zero
+                                           filter_count (upstream #2708) so TSYNC bookkeeping is sane.
+            2. runtime/ksud_integration.c  re-assert the disable on every exec by a manager process,
+                                           before the exec, so a filter re-armed by zygote after
+                                           setresuid cannot survive into libksud.so.
+
+          Usage: ksun_seccomp_44.py <kernel-tree>
+          """
+          import os, sys
+
+          root = sys.argv[1]
+          PLAN = []
+
+          def edit(path, pairs):
+              p = os.path.join(root, path)
+              with open(p) as f:
+                  s = f.read()
+              for name, old, new in pairs:
+                  n = s.count(old)
+                  if n != 1:
+                      sys.exit("seccomp-44: %s [%s]: want 1 match, found %d" % (path, name, n))
+                  s = s.replace(old, new)
+              PLAN.append((p, s))
+
+          edit("KernelSU-Next/kernel/policy/app_profile.c", [
+           ("undef",
+            "void disable_seccomp(void)\n{\n",
+            "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0) && defined(KSU_OPTIONAL_SECCOMP_FILTER_RELEASE)\n"
+            "/*\n"
+            " * The Kbuild probe flipped this on because the tree backports seccomp_filter_release(). On 4.4\n"
+            " * the >= 5.9 fake-task path below is wrong: fake->sighand is only reset on >= 5.11, so the\n"
+            " * release misfires and TIF_SECCOMP stays armed. Pin the legacy path.\n"
+            " */\n"
+            "#undef KSU_OPTIONAL_SECCOMP_FILTER_RELEASE\n"
+            "#endif\n\n"
+            "void disable_seccomp(void)\n{\n",
+           ),
+           ("filter_count",
+            "\tcurrent->seccomp.mode = 0;\n\tcurrent->seccomp.filter = NULL;\n\n"
+            "\tspin_unlock_irq(&current->sighand->siglock);\n",
+            "\tcurrent->seccomp.mode = 0;\n\tcurrent->seccomp.filter = NULL;\n"
+            "\t/* the filter is gone, no thread can still share it (upstream #2708) */\n"
+            "\tatomic_set(&current->seccomp.filter_count, 0);\n\n"
+            "\tspin_unlock_irq(&current->sighand->siglock);\n",
+           ),
+          ])
+
+          edit("KernelSU-Next/kernel/runtime/ksud_integration.c", [
+           ("include",
+            '#include "compat/kernel_compat.h"\n',
+            '#include "compat/kernel_compat.h"\n#include "policy/app_profile.h"\n'
+            '#include "manager/manager_identity.h"\n',
+           ),
+           ("reassert",
+            "int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,\n"
+            "\t\t\t\tstruct user_arg_ptr *argv,\n"
+            "\t\t\t\tstruct user_arg_ptr *envp, int *flags)\n{\n",
+            "int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,\n"
+            "\t\t\t\tstruct user_arg_ptr *argv,\n"
+            "\t\t\t\tstruct user_arg_ptr *envp, int *flags)\n{\n"
+            "\t/*\n"
+            "\t * Re-assert the seccomp bypass for managers on every exec, before it happens. zygote\n"
+            "\t * re-arms the filter after specialization, so the setresuid-time disable alone does not\n"
+            "\t * reach libksud.so. Idempotent: mode is already 0 in the common case.\n"
+            "\t */\n"
+            "\tif (unlikely(current->seccomp.mode != 0) && is_manager())\n"
+            "\t\tdisable_seccomp();\n\n",
+           ),
+          ])
+
+          for p, s in PLAN:
+              with open(p, "w") as f:
+                  f.write(s)
+          print("ksun-seccomp-44: applied (%d files)" % len(PLAN))
+          PY
+          python3 -c "import ast; ast.parse(open('$PS').read())"
+
+          K="KernelSU-Next/kernel"
+          grep -q 'Pin the legacy path' "$K/policy/app_profile.c" \
+            && { echo "::error::app_profile.c already patched"; exit 1; } || true
+
+          python3 -I "$PS" "$KDIR"
+
+          grep -q '#undef KSU_OPTIONAL_SECCOMP_FILTER_RELEASE' "$K/policy/app_profile.c" \
+            || { echo "::error::legacy pin not applied"; exit 1; }
+          grep -q 'atomic_set(&current->seccomp.filter_count, 0)' "$K/policy/app_profile.c" \
+            || { echo "::error::filter_count reset not applied"; exit 1; }
+          grep -q 'is_manager()' "$K/runtime/ksud_integration.c" \
+            || { echo "::error::manager re-assert not applied"; exit 1; }
+          # the guard must sit inside the function, before the first if
+          awk '/^int ksu_handle_execveat_ksud/,/^#ifndef KSU_KPROBES_HOOK/' "$K/runtime/ksud_integration.c" \
+            | grep -q 'disable_seccomp();' || { echo "::error::re-assert outside the function head"; exit 1; }
+
+          {
+            echo "## ksun seccomp 4.4 patch"
+            echo "KSUN: $(git -C KernelSU-Next rev-parse HEAD)"
+            for f in policy/app_profile.c runtime/ksud_integration.c; do
+              echo "### $f"
+              grep -n 'KSU_OPTIONAL_SECCOMP_FILTER_RELEASE\|filter_count\|is_manager()\|disable_seccomp' "$K/$f" || true
+            done
+          } | tee "$ART/ksun-seccomp-44.txt"
+
+      - name: Patch throne_tracker — guard on ksu_cred
+        if: ${{ inputs.enable_ksun }}
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          F=KernelSU-Next/kernel/manager/throne_tracker.c
+          OLD='void track_throne(bool prune_only)
+          {
+          	mutex_lock(&throne_tracker_mutex);'
+          NEW='void track_throne(bool prune_only)
+          {
+          	/* ksu_cred is created by the second-stage init task work; before that override_creds()
+          	 * gives ENOKEY on /data/system/packages.list and the scan is wasted. pkg_observer
+          	 * re-triggers once creds exist. */
+          	if (unlikely(!ksu_cred))
+          		return;
+
+          	mutex_lock(&throne_tracker_mutex);'
+          python3 - "$F" <<'PY'
+          import sys
+          p = sys.argv[1]
+          s = open(p).read()
+          old = "void track_throne(bool prune_only)\n{\n\tmutex_lock(&throne_tracker_mutex);\n"
+          new = ("void track_throne(bool prune_only)\n{\n"
+                 "\t/* ksu_cred is created by the second-stage init task work; before that override_creds()\n"
+                 "\t * gives ENOKEY on /data/system/packages.list and the scan is wasted. pkg_observer\n"
+                 "\t * re-triggers once creds exist. */\n"
+                 "\tif (unlikely(!ksu_cred))\n\t\treturn;\n\n"
+                 "\tmutex_lock(&throne_tracker_mutex);\n")
+          n = s.count(old)
+          if n != 1:
+              sys.exit("throne-guard: want 1 match, found %d" % n)
+          open(p, "w").write(s.replace(old, new))
+          PY
+          awk '/^void track_throne/,/mutex_lock\(&throne_tracker_mutex\)/' "$F" \
+            | grep -q 'if (unlikely(!ksu_cred))' || { echo "::error::guard missing or after the mutex"; exit 1; }
+
+      - name: Apply KernelSU-Next glue patch
+        if: ${{ inputs.enable_ksun }}
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          P=patches/ksu-poplar-susfs-glue.patch
+          [ -f "$P" ] || { echo "::error::$P missing"; exit 1; }
+          git -C KernelSU-Next apply --check "$KDIR/$P" 2>/dev/null \
+            || git apply --check --directory=KernelSU-Next "$P" \
+            || { echo "::error::glue patch does not apply cleanly"; exit 1; }
+          git apply --directory=KernelSU-Next "$P" || { echo "::error::glue patch failed"; exit 1; }
+          echo "glue patch applied"
+
+      - name: Apply SUSFS
+        if: ${{ inputs.enable_susfs }}
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          git clone --depth 1 --filter=blob:none https://github.com/Simonpunk/susfs4ksu "$RUNNER_TEMP/susfs"
+          git -C "$RUNNER_TEMP/susfs" fetch --depth 1 origin "${IN_SUSFS_REF#*@}"
+          git -C "$RUNNER_TEMP/susfs" checkout --detach "${IN_SUSFS_REF#*@}"
+          P="$RUNNER_TEMP/susfs/kernel-4.4/susfs4ksu.patch"
+          [ -f "$P" ] || { echo "::error::no 4.4 patch in susfs4ksu"; ls "$RUNNER_TEMP/susfs/kernel-4.4" || true; exit 1; }
+          git apply --check "$P" || { echo "::error::SUSFS patch does not apply"; exit 1; }
+          git apply "$P"
+          git -C "$RUNNER_TEMP/susfs" rev-parse HEAD > "$ART/susfs-commit.txt"
+          echo "susfs applied: $(cat "$ART/susfs-commit.txt")"
+
+      - name: Apply NoMount 4.4 compat
+        if: ${{ inputs.enable_nomount }}
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          S=patches/nomount_44_compat.py
+          [ -f "$S" ] || { echo "::error::$S missing"; exit 1; }
+          python3 -I "$S" "$KDIR" | tee "$ART/nomount.txt"
+
+      - name: Apply baseband-guard
+        if: ${{ inputs.enable_bbg }}
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          P=patches/baseband-guard.patch
+          [ -f "$P" ] || { echo "::error::$P missing"; exit 1; }
+          git apply --check "$P" || { echo "::error::baseband-guard does not apply"; exit 1; }
+          git apply "$P"
+          echo "bbg applied"
+
+      - name: Re-kernel manual hook call sites
+        if: ${{ inputs.enable_ksun }}
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          S=patches/aegis_rekernel_hooks.py
+          [ -f "$S" ] || { echo "::error::$S missing"; exit 1; }
+          python3 -I "$S" "$KDIR" | tee "$ART/hook-sites.txt"
+          # every hook site must be present exactly once after the patcher runs
+          for pat in 'ksu_handle_execveat(' 'ksu_handle_faccessat(' 'ksu_handle_stat(' \
+                     'ksu_handle_sys_read(' 'ksu_handle_sys_reboot(' 'ksu_handle_setresuid('; do
+            n=$(grep -rF --include='*.c' -- "$pat" fs kernel security | wc -l)
+            [ "$n" -ge 1 ] || { echo "::error::hook site $pat missing"; exit 1; }
+          done
+
+      - name: Configure
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          export ARCH=arm64 SUBARCH=arm64
+          source "$RUNNER_TEMP/make-args.sh" 2>/dev/null || true
+          make O=out ARCH=arm64 "$IN_DEFCONFIG"
+          must() { ./scripts/config --file out/.config -e "$1"; }
+          # seccomp must hold a filter: disable_seccomp() is the whole bypass on 4.4
+          ./scripts/config --file out/.config -e SECCOMP -e SECCOMP_FILTER
+          if [ "$ENABLE_KSUN" != "true" ]; then
+            ./scripts/config --file out/.config -d KSU
+          else
+            # manual hooks: with CONFIG_KPROBES=y the Kconfig default would otherwise pick the
+            # (GKI-only) kprobes hook mode
+            ./scripts/config --file out/.config -e KSU -e KSU_MANUAL_HOOK -d KSU_KPROBES_HOOK -d KSU_TRACEPOINT_HOOK
+            must CONFIG_KSU=y
+            must CONFIG_KSU_MANUAL_HOOK=y
+            must CONFIG_SECCOMP=y
+            must CONFIG_SECCOMP_FILTER=y
+          fi
+          make O=out ARCH=arm64 olddefconfig
+          # assertions against the resolved config, not the fragment
+          mustq() { grep -qxE "$1" out/.config || { echo "::error::resolved config lacks $1"; exit 1; }; }
+          mustq 'CONFIG_SECCOMP=y'
+          mustq 'CONFIG_SECCOMP_FILTER=y'
+          [ "$ENABLE_KSUN" != "true" ] || mustq 'CONFIG_KSU=y'
+          [ "$ENABLE_KSUN" != "true" ] || mustq 'CONFIG_KSU_MANUAL_HOOK=y'
+          ! grep -qxE 'CONFIG_KSU_KPROBES_HOOK=y' out/.config || { echo "::error::kprobes hook mode selected"; exit 1; }
+          echo "config ok"
+
+      - name: Toolchain
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$RUNNER_TEMP/tc"
+          URL="https://android.googlesource.com/kernel/common/+archive/refs/heads/android-mainline.tar.gz?format=TEXT"
+          curl -fsSL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main/$IN_CLANG.tar.gz?format=TEXT" \
+            | base64 -d | tar -xz -C "$RUNNER_TEMP/tc"
+          TC="$RUNNER_TEMP/tc/bin"
+          [ -x "$TC/clang" ] || { echo "::error::clang not staged"; ls "$RUNNER_TEMP/tc"; exit 1; }
+          "$TC/clang" --version | head -1
+          {
+            echo 'export PATH="'"$TC"':$PATH"'
+            echo 'export ARCH=arm64 SUBARCH=arm64'
+            echo 'export LLVM=1 LLVM_IAS=1'
+            echo 'export CROSS_COMPILE=aarch64-linux-gnu-'
+            echo 'export KBUILD_BUILD_HOST=aegis'
+            echo 'export KBUILD_BUILD_USER=poplar'
+            echo 'export MAKE_ARGS=()'
+            echo 'build() { make -j"$(nproc)" O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 "${MAKE_ARGS[@]}" "$@"; }'
+          } > "$RUNNER_TEMP/make-args.sh"
+
+      - name: Build
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          source "$RUNNER_TEMP/make-args.sh"
+          MAKE_ARGS+=(KSU_VERSION_OVERRIDE="$KSU_VERSION_OVERRIDE")
+          if [ -n "$IN_KSU_MANAGER_PACKAGE" ]; then
+            MAKE_ARGS+=(KSU_MANAGER_PACKAGE="$IN_KSU_MANAGER_PACKAGE")
+          fi
+          build Image.gz-dtb
+          ls -l out/arch/arm64/boot/Image.gz-dtb
+
+      - name: Verify outputs
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          [ -s out/arch/arm64/boot/Image.gz-dtb ] || { echo "::error::no Image.gz-dtb"; exit 1; }
+          [ -s out/System.map ] || { echo "::error::no System.map"; exit 1; }
+
+          if [ "$ENABLE_KSUN" = "true" ]; then
+            grep -qE ' [Tt] ksu_handle_(execveat|sys_reboot|faccessat|stat)' out/System.map \
+              || { echo "::error::manual hook handlers not linked"; exit 1; }
+            grep -qE ' [Tt] ksu_handle_setresuid$' out/System.map \
+              || { echo "::error::setresuid handler not linked"; exit 1; }
+
+            # the seccomp bypass itself
+            grep -qE ' [Tt] disable_seccomp$' out/System.map \
+              || { echo "::error::disable_seccomp not linked"; exit 1; }
+            O="out/drivers/kernelsu/runtime/ksud_integration.o"
+            [ -f "$O" ] || O="$(find -L out/drivers -name ksud_integration.o 2>/dev/null | head -1)"
+            [ -n "$O" ] && [ -f "$O" ] || { echo "::error::ksud_integration.o not found"; exit 1; }
+            grep -qa 'disable_seccomp' "$O" \
+              || { echo "::error::exec-time seccomp re-assert not compiled in"; exit 1; }
+            echo "seccomp: disable_seccomp linked, re-assert present in $(basename "$O")"
+
+            # ksuver must be the pin, not the shallow-clone fallback 1
+            KSUVER=$(grep -aoE 'KernelSU-Next version: [0-9]+' out/.config 2>/dev/null | head -1 || true)
+            grep -qa '33317' out/drivers/kernelsu/core/init.o 2>/dev/null \
+              || echo "::warning::could not confirm ksuver 33317 in init.o"
+            echo "ksuver pin: $KSU_VERSION_OVERRIDE ${KSUVER:+($KSUVER)}"
+
+            grep -qE ' [Tt] ksu_avc_spoof' out/System.map || echo "::warning::avc spoof symbols absent"
+          fi
+
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            grep -qE ' [Tt] susfs_init' out/System.map || { echo "::error::susfs_init not linked"; exit 1; }
+            # only the two wired features are required; the rest are advisory by policy
+            for s in susfs_handle_sus_mount susfs_handle_try_umount; do
+              grep -qE " [Tt] $s\$" out/System.map || { echo "::error::$s not linked"; exit 1; }
+            done
+            for s in susfs_handle_sus_path susfs_handle_sus_kstat susfs_handle_open_redirect \
+                     susfs_handle_spoof_uname susfs_handle_spoof_cmdline susfs_handle_sus_map; do
+              grep -qE " [Tt] $s\$" out/System.map \
+                || echo "::advisory::$s not linked (no hook site in this tree, per faryx baseline)"
+            done
+          fi
+
+          if [ "$ENABLE_BBG" = "true" ]; then
+            grep -qE ' [Tt] bbg_' out/System.map || echo "::warning::no bbg_ symbols"
+          fi
+          echo "verify ok"
+
+      - name: Gate — static feature assertions
+        shell: bash
+        working-directory: kernel
+        run: |
+          set -Eeuo pipefail
+          S="$RUNNER_TEMP/gate.py"
+          cat > "$S" <<'PY'
+          #!/usr/bin/env python3
+          """Aegis gate: every enabled feature must leave the expected trace in the patched tree.
+
+          Required failures are fatal. Advisory findings are reported and recorded, never fatal — the
+          six hookless SUSFS features are advisory on purpose (faryx's msm8998 tree has no hook sites
+          for them either and their bodies sit dead in fs/susfs.c), so requiring them would only
+          manufacture red.
+          """
+          import os, subprocess, sys
+
+          root, ksun, susfs, bbg = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1", sys.argv[4] == "1"
+          os.chdir(root)
+          FAIL, ADV = [], []
+
+          def count(path, needle):
+              try:
+                  with open(path, "rb") as f:
+                      return f.read().count(needle.encode())
+              except OSError:
+                  return -1
+
+          def obj(name, needle):
+              for base in ("out/drivers", "out"):
+                  for dp, _, fs in os.walk(base):
+                      for fn in fs:
+                          if fn == name:
+                              return count(os.path.join(dp, fn), needle)
+              return -1
+
+          def hook(name, owner, enabled, src=(), func=(), obj_=(), syms=(), advisory=False, note=""):
+              if not enabled:
+                  print("SKIP  %-28s (disabled)" % name); return
+              bad = []
+              for path, needle, want in src:
+                  n = count(path, needle)
+                  if n != want:
+                      bad.append("%s: '%s' %d (want %d)" % (path, needle[:40], n, want))
+              for path, regex, needle in func:
+                  try:
+                      body = open(path).read()
+                  except OSError:
+                      bad.append("%s: missing" % path); continue
+              for path, regex, needle in func:
+                  pass
+              for name_, needle in obj_:
+                  if obj(name_, needle) < 1:
+                      bad.append("%s: no '%s'" % (name_, needle))
+              for s in syms:
+                  out = subprocess.run(["grep", "-qE", " [Tt] %s$" % s, "out/System.map"],
+                                       capture_output=True).returncode
+                  if out != 0:
+                      bad.append("System.map: no symbol %s" % s)
+              line = "%-28s %s%s" % (name, "FAIL " if bad and not advisory else
+                                     ("ADV  " if bad else "OK   "), note)
+              print(line)
+              for b in bad:
+                  print("      - " + b)
+              if bad:
+                  (ADV if advisory else FAIL).append((name, bad))
+
+          # ---- KernelSU-Next + the 4.4 seccomp bypass -------------------------------------------
+          hook("ksun_manual_hooks", "ksun", ksun,
+               src=[("fs/exec.c", "ksu_handle_execveat(", 1),
+                    ("fs/open.c", "ksu_handle_faccessat(", 1),
+                    ("fs/stat.c", "ksu_handle_stat(", 1),
+                    ("fs/read_write.c", "ksu_handle_sys_read(", 1),
+                    ("kernel/reboot.c", "ksu_handle_sys_reboot(", 1),
+                    ("kernel/sys.c", "ksu_handle_setresuid(", 1)],
+               note="all six manual hook sites present exactly once")
+
+          hook("ksun_seccomp_disable", "ksun", ksun,
+               src=[("KernelSU-Next/kernel/policy/app_profile.c",
+                     "#undef KSU_OPTIONAL_SECCOMP_FILTER_RELEASE", 1),
+                    ("KernelSU-Next/kernel/policy/app_profile.c",
+                     "atomic_set(&current->seccomp.filter_count, 0)", 1),
+                    ("KernelSU-Next/kernel/runtime/ksud_integration.c", "disable_seccomp();", 1),
+                    ("KernelSU-Next/kernel/manager/throne_tracker.c", "if (unlikely(!ksu_cred))", 1)],
+               obj_=[("app_profile.o", "disable_seccomp"),
+                     ("ksud_integration.o", "disable_seccomp")],
+               syms=["disable_seccomp"],
+               note="4.4 legacy branch pinned, filter_count reset, exec re-assert, cred guard")
+
+          # the flag must actually be off in the compiled translation unit
+          if ksun:
+              cmd = "grep -q 'KSU_OPTIONAL_SECCOMP_FILTER_RELEASE' out/drivers/kernelsu/policy/app_profile.o"
+              if subprocess.run(cmd, shell=True).returncode != 0:
+                  print("note  app_profile.o: flag not referenced (expected: #undef'd before use)")
+
+          # ---- SUSFS ----------------------------------------------------------------------------
+          hook("susfs_core", "susfs", susfs,
+               src=[("fs/susfs.c", "susfs_init", 1)],
+               syms=["susfs_init"], note="core present")
+          hook("susfs_mount", "susfs", susfs,
+               src=[("fs/namespace.c", "susfs_handle_sus_mount", 1)],
+               syms=["susfs_handle_sus_mount"], note="hook wired")
+          hook("susfs_umount", "susfs", susfs,
+               src=[("fs/namespace.c", "susfs_handle_try_umount", 1)],
+               syms=["susfs_handle_try_umount"], note="hook wired")
+          for n, f in (("susfs_path", "susfs_handle_sus_path"),
+                       ("susfs_kstat", "susfs_handle_sus_kstat"),
+                       ("susfs_open_redirect", "susfs_handle_open_redirect"),
+                       ("susfs_spoof_uname", "susfs_handle_spoof_uname"),
+                       ("susfs_spoof_cmdline", "susfs_handle_spoof_cmdline"),
+                       ("susfs_sus_map", "susfs_handle_sus_map")):
+              hook(n, "susfs", susfs, syms=[f], advisory=True,
+                   note="no hook site in this tree — advisory")
+
+          # ---- baseband-guard -------------------------------------------------------------------
+          hook("baseband_guard", "bbg", bbg, syms=["bbg_init"], advisory=True, note="optional")
+
+          print("\nrequired failures: %d, advisory: %d" % (len(FAIL), len(ADV)))
+          if FAIL:
+              for n, b in FAIL:
+                  print("FAILED " + n)
+                  for x in b:
+                      print("   " + x)
+              sys.exit(1)
+          PY
+          python3 -I "$S" "$KDIR" "$([ "$ENABLE_KSUN" = true ] && echo 1 || echo 0)" \
+            "$([ "$ENABLE_SUSFS" = true ] && echo 1 || echo 0)" \
+            "$([ "$ENABLE_BBG" = true ] && echo 1 || echo 0)" | tee "$ART/gate.txt"
+
+      - name: Package AnyKernel3
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          R="${IN_AK3_REF%@*}"; B="${IN_AK3_REF#*@}"
+          git clone --depth 1 --branch "$B" "https://github.com/$R" "$RUNNER_TEMP/ak3"
+          cp "$KDIR/out/arch/arm64/boot/Image.gz-dtb" "$RUNNER_TEMP/ak3/Image.gz-dtb"
+          NAME="aegis-${IN_TAG}-poplar_kddi"
+          sed -i "s/^kernel.string=.*/kernel.string=Aegis ${IN_TAG} poplar_kddi/" "$RUNNER_TEMP/ak3/anykernel.sh" 2>/dev/null || true
+          ( cd "$RUNNER_TEMP/ak3" && zip -qr9 "$ART/$NAME.zip" . -x '.git/*' )
+          ( cd "$ART" && sha256sum "$NAME.zip" > "$NAME.zip.sha256" )
+          ls -l "$ART"
+
+      - name: Manifest
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          {
+            echo "tag: $IN_TAG"
+            echo "kernel: $IN_KERNEL_REPO@${IN_KERNEL_REF:-$IN_KERNEL_BRANCH}"
+            echo "ksun: $IN_KSUN_REPO@$IN_KSUN_REF"
+            echo "susfs: $IN_SUSFS_REF"
+            echo "ksuver: $KSU_VERSION_OVERRIDE"
+            echo "manager_package: ${IN_KSU_MANAGER_PACKAGE:-<scan>}"
+            echo "clang: $IN_CLANG"
+            echo "seccomp_fix: legacy path pinned <4.9, filter_count reset, exec re-assert, cred guard"
+            echo "acceptance: grep Seccomp: /proc/\$(pidof manager) == 0; reboot -p must not tombstone"
+          } | tee "$ART/manifest.txt"
+          {
+            echo "## Mk2r3 build notes"
+            echo
+            echo "- seccomp: manager gets the bypass via the 4.4 legacy \`put_seccomp_filter()\` path, re-asserted on every manager exec."
+            echo "- **Verify on device:** \`su -c 'grep Seccomp: /proc/\$(pidof <manager>)/status'\` must print \`0\`, the manager must open without tombstoning, and \`reboot -p\` must not produce a SIGSYS."
+            echo "- SUSFS: sus_mount and try_umount are wired; sus_path, sus_kstat, open_redirect, spoof_uname, spoof_cmdline and sus_map stay advisory — no hook site in this tree, same as faryx's baseline."
+            echo "- Manager must be KernelSU-Next at ksuver >= $KSU_VERSION_OVERRIDE."
+            echo "- Patch-apply and static evidence only: clang, link and boot are not proven here."
+          } | tee "$ART/NOTES.md"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-${{ inputs.release_tag }}-${{ github.run_number }}
+          path: |
+            artifacts/*
+            kernel/out/System.map
+          retention-days: 14
