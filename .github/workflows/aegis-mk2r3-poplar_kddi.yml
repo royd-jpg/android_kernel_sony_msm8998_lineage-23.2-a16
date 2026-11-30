@@ -642,19 +642,30 @@ jobs:
           grep -q 'susfs_try_umount(old_uid, new_uid)' KernelSU-Next/kernel/hook/setuid_hook.c || { echo "::error::try_umount call missing in setuid_hook.c"; exit 1; }
           echo "SUSFS applied: faryx $FARYX_SHA subset + KSUN glue $KSUN_GLUE_PATCH_SEL (sha256 $KSUN_GLUE_SHA256_SEL) on KSUN $(git -C KernelSU-Next rev-parse HEAD)"
 
-      - name: Apply SUSFS kernel hook sites (make every SUSFS feature active)
+      - name: Apply SUSFS SUS_MOUNT hooks (fs/namespace.c)
         if: ${{ inputs.enable_susfs }}
         shell: bash
         run: |
           set -Eeuo pipefail
           cd "$KDIR"
           mkdir -p "$ART"
-          [ -f "$SUSFS_HOOKS_PY" ] || { echo "::error::$SUSFS_HOOKS_PY missing"; exit 1; }
-          python3 -m py_compile "$SUSFS_HOOKS_PY"
-          python3 -I "$SUSFS_HOOKS_PY" "$KDIR"
-          git diff --stat
-          git diff > "$ART/aegis-susfs-hooks.patch"
-          echo "audit patch: $ART/aegis-susfs-hooks.patch ($(wc -l < "$ART/aegis-susfs-hooks.patch") lines)"
+          P="patches/ksun_sus_mount_44.py"
+          [ -f "$P" ] || { echo "::error::$P missing"; exit 1; }
+          python3 -m py_compile "$P"
+          grep -q 'VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT' fs/namespace.c \
+            && { echo "::error::fs/namespace.c already patched"; exit 1; } || true
+
+          python3 -I "$P" "$KDIR"
+
+          g() { grep -qF -- "$2" "$1" || { echo "::error::sus_mount hook missing in $1: '$2'"; exit 1; }; }
+          g fs/namespace.c 'susfs_alloc_non_unshare_ksu_vfsmnt('
+          g fs/namespace.c 'susfs_alloc_unshare_ksu_vfsmnt('
+          g fs/namespace.c 'VFSMOUNT_MNT_FLAGS_KSU_UNSHARED_MNT'
+          g fs/namespace.c 'susfs_get_non_sus_vfsmnt_from_vfsmnt('
+          g fs/namespace.c 'CL_COPY_MNT_NS'
+
+          git diff -- fs/namespace.c > "$ART/aegis-sus-mount.patch"
+          echo "sus_mount hooks applied ($(wc -l < "$ART/aegis-sus-mount.patch") lines, mnt_alloc_group_id not ported)"
 
       - name: Validate SUSFS hook sites
         if: ${{ inputs.enable_susfs }}
