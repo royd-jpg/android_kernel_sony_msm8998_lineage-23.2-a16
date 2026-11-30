@@ -12,18 +12,21 @@ fake-task path on a 4.4 kernel. That path needs filter_count bookkeeping on the 
 fake->sighand reset gated on >= 5.11, which 4.4 never reaches. The release misfires and TIF_SECCOMP
 stays armed on the thread.
 
-All anchors are regexes with [ \\t]* so they survive the file's mixed tab/space indentation and the other
-pinned revisions. Indentation is preserved from the match. Nothing is written unless every anchor
-matches exactly once.
+Each file is loaded ONCE, edited sequentially in memory, and written ONCE. Earlier versions of this
+script re-read each file from disk for every (exact|re) call and wrote all pending versions at the end,
+so a second edit to the same file silently discarded the first (the atomic.h include and the
+ksud_integration.c header includes were both lost on every run). Fixed here by threading one `s` string
+through every edit for a given path.
 
 Edits:
-  1. policy/app_profile.c        pin the legacy put_seccomp_filter() path below 4.9, zero filter_count
-                                 (upstream #2708) so TSYNC bookkeeping cannot go stale.
-  2. runtime/ksud_integration.c  re-assert the disable on every exec by a manager process, before the
-                                 exec, so a filter re-armed by zygote after setresuid cannot survive
-                                 into libksud.so.
-  3. manager/throne_tracker.c    return early while ksu_cred is NULL; removes the ENOKEY scan at t=25s
-                                 and the duplicate rescan at t=48s.
+  1. policy/app_profile.c        add #include <linux/atomic.h>; pin the legacy put_seccomp_filter()
+                                 path below 4.9; zero filter_count (upstream #2708).
+  2. runtime/ksud_integration.c  add the two extra includes it needs; re-assert the disable on every
+                                 exec by a manager process, before the exec.
+  3. manager/throne_tracker.c    return early while ksu_cred is NULL, inserted BETWEEN the function
+                                 opening brace and the mutex_lock() call (not after it) -- the
+                                 verification step only scans up to and including mutex_lock(), so the
+                                 guard must land inside that window.
 
 Usage: ksun_seccomp_44.py <kernel-tree>
 """
@@ -32,40 +35,42 @@ import re
 import sys
 
 root = sys.argv[1]
-PLAN = []
 
 
-def _load(path):
+def load(path):
     p = os.path.join(root, path)
     with open(p, encoding="utf-8") as f:
         return p, f.read()
 
 
-def _sub(s, pat, repl, label, path):
+def apply_exact(s, old, new, label, path):
+    n = s.count(old)
+    if n != 1:
+        sys.exit("seccomp-44: %s [%s]: want 1 match, found %d" % (path, label, n))
+    return s.replace(old, new)
+
+
+def apply_re(s, pat, repl, label, path):
     hits = len(re.findall(pat, s, re.M))
     if hits != 1:
         sys.exit("seccomp-44: %s [%s]: want 1 match, found %d" % (path, label, hits))
     return re.sub(pat, repl, s, count=1, flags=re.M)
 
 
-def edit_exact(path, pairs):
-    p, s = _load(path)
-    for label, old, new in pairs:
-        n = s.count(old)
-        if n != 1:
-            sys.exit("seccomp-44: %s [%s]: want 1 match, found %d" % (path, label, n))
-        s = s.replace(old, new)
-    PLAN.append((p, s))
+written = []
+
+# ---------------------------------------------------------------- app_profile.c
+path = "KernelSU-Next/kernel/policy/app_profile.c"
+p, s = load(path)
+
+s = apply_exact(
+    s,
+    "#include <linux/seccomp.h>\n",
+    "#include <linux/seccomp.h>\n#include <linux/atomic.h>\n",
+    "include-atomic", path,
+)
 
 
-def edit_re(path, pairs):
-    p, s = _load(path)
-    for label, pat, repl in pairs:
-        s = _sub(s, pat, repl, label, path)
-    PLAN.append((p, s))
-
-
-# --- 1. app_profile.c: legacy path + filter_count ------------------------------------------
 def _undef(m):
     return (
         "#if LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0) && defined(KSU_OPTIONAL_SECCOMP_FILTER_RELEASE)\n"
@@ -79,6 +84,14 @@ def _undef(m):
     )
 
 
+s = apply_re(
+    s,
+    r"^void disable_seccomp\(void\)\n\{\n",
+    _undef,
+    "undef", path,
+)
+
+
 def _filter_count(m):
     ind = m.group(1)
     return (
@@ -90,20 +103,30 @@ def _filter_count(m):
     )
 
 
-edit_exact("KernelSU-Next/kernel/policy/app_profile.c", [
-    ("include-atomic", "#include <linux/seccomp.h>\n",
-     "#include <linux/seccomp.h>\n#include <linux/atomic.h>\n"),
-])
-edit_re("KernelSU-Next/kernel/policy/app_profile.c", [
-    ("undef", r"^void disable_seccomp\(void\)\n\{\n", _undef),
-    ("filter_count",
-     r"^([ \t]*)current->seccomp\.mode = 0;\n"
-     r"^[ \t]*current->seccomp\.filter = NULL;\n\n"
-     r"^[ \t]*spin_unlock_irq\(&current->sighand->siglock\);",
-     _filter_count),
-])
+s = apply_re(
+    s,
+    r"^([ \t]*)current->seccomp\.mode = 0;\n"
+    r"^[ \t]*current->seccomp\.filter = NULL;\n\n"
+    r"^[ \t]*spin_unlock_irq\(&current->sighand->siglock\);",
+    _filter_count,
+    "filter_count", path,
+)
 
-# --- 2. ksud_integration.c: exec-time re-assert --------------------------------------------
+written.append((p, s))
+
+# ---------------------------------------------------------------- ksud_integration.c
+path = "KernelSU-Next/kernel/runtime/ksud_integration.c"
+p, s = load(path)
+
+s = apply_exact(
+    s,
+    '#include "compat/kernel_compat.h"\n',
+    '#include "compat/kernel_compat.h"\n#include "policy/app_profile.h"\n'
+    '#include "manager/manager_identity.h"\n',
+    "include", path,
+)
+
+
 def _reassert(m):
     return m.group(0) + (
         "\t/*\n"
@@ -116,39 +139,46 @@ def _reassert(m):
     )
 
 
-edit_exact("KernelSU-Next/kernel/runtime/ksud_integration.c", [
-    ("include", '#include "compat/kernel_compat.h"\n',
-     '#include "compat/kernel_compat.h"\n#include "policy/app_profile.h"\n'
-     '#include "manager/manager_identity.h"\n'),
-])
-edit_re("KernelSU-Next/kernel/runtime/ksud_integration.c", [
-    ("reassert",
-     r"^int ksu_handle_execveat_ksud\(int \*fd, struct filename \*\*filename_ptr,\n"
-     r"^[ \t]*struct user_arg_ptr \*argv,\n"
-     r"^[ \t]*struct user_arg_ptr \*envp, int \*flags\)\n"
-     r"^\{\n",
-     _reassert),
-])
+s = apply_re(
+    s,
+    r"^int ksu_handle_execveat_ksud\(int \*fd, struct filename \*\*filename_ptr,\n"
+    r"^[ \t]*struct user_arg_ptr \*argv,\n"
+    r"^[ \t]*struct user_arg_ptr \*envp, int \*flags\)\n"
+    r"^\{\n",
+    _reassert,
+    "reassert", path,
+)
 
-# --- 3. throne_tracker.c: ksu_cred guard ---------------------------------------------------
+written.append((p, s))
+
+# ---------------------------------------------------------------- throne_tracker.c
+path = "KernelSU-Next/kernel/manager/throne_tracker.c"
+p, s = load(path)
+
+
 def _cred_guard(m):
-    return m.group(0) + (
+    # group(1) = signature + opening brace; group(2) = the mutex_lock(...) line, kept
+    # intact so the awk '/^void track_throne/,/mutex_lock(.../' verification window
+    # still ends on it -- the guard is spliced strictly BETWEEN the two groups.
+    return m.group(1) + (
         "\t/* ksu_cred is created by the second-stage init task work; before that override_creds()\n"
         "\t * gives ENOKEY on /data/system/packages.list and the scan is wasted. pkg_observer\n"
         "\t * re-triggers once creds exist. */\n"
         "\tif (unlikely(!ksu_cred))\n\t\treturn;\n\n"
-    )
+    ) + m.group(2)
 
 
-edit_re("KernelSU-Next/kernel/manager/throne_tracker.c", [
-    ("cred-guard",
-     r"^void track_throne\(bool prune_only\)\n"
-     r"^\{\n"
-     r"^[ \t]*mutex_lock\(&throne_tracker_mutex\);\n",
-     _cred_guard),
-])
+s = apply_re(
+    s,
+    r"^(void track_throne\(bool prune_only\)\n\{\n)"
+    r"([ \t]*mutex_lock\(&throne_tracker_mutex\);\n)",
+    _cred_guard,
+    "cred-guard", path,
+)
 
-for p, s in PLAN:
+written.append((p, s))
+
+for p, s in written:
     with open(p, "w", encoding="utf-8") as f:
         f.write(s)
-print("ksun-seccomp-44: applied (%d files)" % len(PLAN))
+print("ksun-seccomp-44: applied (%d files)" % len(written))
