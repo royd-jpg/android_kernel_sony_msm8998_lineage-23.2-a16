@@ -674,12 +674,28 @@ jobs:
             printf '\nconfig KSU_SUSFS\n\tbool "SUSFS"\n\tdepends on KSU\n\thelp\n\t  SUSFS v2.3.0 (faryx %s).\n' "$FARYX_SHA" >> fs/Kconfig
           fi
 
-          git apply --verbose "$KSUN_GLUE_PATCH_SEL"
+          # The glue patch's paths (kernel/Kbuild, kernel/core/init.c, kernel/hook/setuid_hook.c, ...)
+          # are relative to the KernelSU-Next submodule ROOT, not $KDIR -- "kernel/Kbuild" really lives
+          # at $KDIR/KernelSU-Next/kernel/Kbuild. Applying from $KDIR with no --directory fails with
+          # "No such file or directory" even though the file exists, because git looks for
+          # $KDIR/kernel/Kbuild, which does not exist ($KDIR's own tree has no top-level kernel/ dir).
+          # Try plain apply first (covers a patch authored with the KernelSU-Next/ prefix already in
+          # its paths), then fall back to --directory=KernelSU-Next.
+          if git apply --check "$KSUN_GLUE_PATCH_SEL" 2>/dev/null; then
+            git apply --verbose "$KSUN_GLUE_PATCH_SEL"
+          elif git apply --check --directory=KernelSU-Next "$KSUN_GLUE_PATCH_SEL" 2>/dev/null; then
+            git apply --verbose --directory=KernelSU-Next "$KSUN_GLUE_PATCH_SEL"
+          else
+            echo "::error::$KSUN_GLUE_PATCH_SEL does not apply cleanly from \$KDIR or with --directory=KernelSU-Next"
+            git apply --check --directory=KernelSU-Next "$KSUN_GLUE_PATCH_SEL" || true
+            exit 1
+          fi
+
           grep -q 'SUSFS_MAGIC' KernelSU-Next/kernel/supercall/supercall.c || { echo "::error::SUSFS_MAGIC dispatch missing in supercall.c"; exit 1; }
           grep -q 'susfs_init();' KernelSU-Next/kernel/core/init.c || { echo "::error::susfs_init() call missing in core/init.c"; exit 1; }
           grep -q 'susfs_try_umount(old_uid, new_uid)' KernelSU-Next/kernel/hook/setuid_hook.c || { echo "::error::try_umount call missing in setuid_hook.c"; exit 1; }
           echo "SUSFS applied: faryx $FARYX_SHA subset + KSUN glue $KSUN_GLUE_PATCH_SEL (sha256 $KSUN_GLUE_SHA256_SEL) on KSUN $(git -C KernelSU-Next rev-parse HEAD)"
-
+          
       - name: Apply SUSFS kernel hook sites (make every SUSFS feature active)
         if: ${{ inputs.enable_susfs }}
         shell: bash
