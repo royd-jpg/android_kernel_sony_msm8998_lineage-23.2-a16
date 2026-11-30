@@ -12,7 +12,7 @@ fake-task path on a 4.4 kernel. That path needs filter_count bookkeeping on the 
 fake->sighand reset gated on >= 5.11, which 4.4 never reaches. The release misfires and TIF_SECCOMP
 stays armed on the thread.
 
-All anchors are regexes with [ \t]* so they survive the file's mixed tab/space indentation and the other
+All anchors are regexes with [ \\t]* so they survive the file's mixed tab/space indentation and the other
 pinned revisions. Indentation is preserved from the match. Nothing is written unless every anchor
 matches exactly once.
 
@@ -80,13 +80,13 @@ def _undef(m):
 
 
 def _filter_count(m):
-    ind, spin = m.group(1), m.group(3)
+    ind = m.group(1)
     return (
         ind + "current->seccomp.mode = 0;\n"
         + ind + "current->seccomp.filter = NULL;\n"
         + ind + "/* the filter is gone, no thread can still share it (upstream #2708) */\n"
         + ind + "atomic_set(&current->seccomp.filter_count, 0);\n\n"
-        + spin + "spin_unlock_irq(&current->sighand->siglock);"
+        + ind + "spin_unlock_irq(&current->sighand->siglock);"
     )
 
 
@@ -99,7 +99,7 @@ edit_re("KernelSU-Next/kernel/policy/app_profile.c", [
     ("filter_count",
      r"^([ \t]*)current->seccomp\.mode = 0;\n"
      r"^[ \t]*current->seccomp\.filter = NULL;\n\n"
-     r"^([ \t]*)spin_unlock_irq\(&current->sighand->siglock\);",
+     r"^[ \t]*spin_unlock_irq\(&current->sighand->siglock\);",
      _filter_count),
 ])
 
