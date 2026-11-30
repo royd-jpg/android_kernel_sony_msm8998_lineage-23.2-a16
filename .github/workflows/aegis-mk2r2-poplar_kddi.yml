@@ -247,6 +247,7 @@ jobs:
             echo "::error::enable_susfs=true requires enable_ksun=true (SUSFS is driven by KernelSU-Next)"; exit 1
           fi
           echo "inputs OK"
+
       - name: Checkout kernel (${{ inputs.branch }})
         uses: actions/checkout@v4
         with:
@@ -291,6 +292,7 @@ jobs:
             echo "KBUILD_BUILD_HOST=$IN_BUILD_HOST"
           } >> "$GITHUB_ENV"
           echo "brand=$FINAL_BRAND  kernel HEAD=$SHA  user=$IN_BUILD_USER  host=$IN_BUILD_HOST  ver=#$IN_BUILD_VERSION  ts=$FINAL_DATE"
+
       - name: Init KernelSU-Next submodule (pinned gitlink)
         shell: bash
         run: |
@@ -314,6 +316,7 @@ jobs:
           esac
           [ -L drivers/kernelsu ] || { echo "::error::drivers/kernelsu symlink missing"; exit 1; }
           [ -f drivers/kernelsu/Kconfig ] || { echo "::error::drivers/kernelsu/Kconfig unreachable through symlink"; exit 1; }
+
       - name: Preflight (target, KSUN hooks, no ReSukiSU)
         shell: bash
         run: |
@@ -333,6 +336,7 @@ jobs:
           # shellcheck disable=SC2016
           grep -q 'dtb-$(CONFIG_MACH_SONY_POPLAR_KDDI) += '"$DTB_NAME" arch/arm/boot/dts/qcom/Makefile \
             || { echo "::error::DTB rule for $DTB_NAME missing in qcom/Makefile"; exit 1; }
+
           # No ReSukiSU / SukiSU anywhere. The checkout must also be pristine w.r.t. SUSFS/NoMount: both are
           # applied by the steps below, and applying them onto a tree that already carries them would double-patch.
           # .github is excluded so the workflow files themselves (which name these strings) are not flagged.
@@ -373,16 +377,19 @@ jobs:
             grep -q 'select THREAD_INFO_IN_TASK' arch/arm64/Kconfig \
               || { echo "::error::arm64 does not select THREAD_INFO_IN_TASK; KSU_SUSFS cannot be enabled"; exit 1; }
           fi
+
           # GKI/kprobe-only symbols must not be set for this 4.4 kernel.
           if grep -qE '^CONFIG_KSU_(KPROBES_HOOK|TRACEPOINT_HOOK|SUSFS[A-Z_]*)=y' "$D"; then
             echo "::error::GKI-only/SUSFS KSU option enabled in $DEFCONFIG"; exit 1
           fi
+
           # Manual hooks must be in the tree (KSUN Kbuild refuses to build without kernel/reboot.c hook).
           for pair in "fs/exec.c:ksu_handle_execveat" "fs/open.c:ksu_handle_faccessat" "fs/stat.c:ksu_handle_stat" \
                       "fs/read_write.c:ksu_handle_sys_read" "kernel/reboot.c:ksu_handle_sys_reboot" \
                       "security/selinux/hooks.c:is_ksu_transition" "security/selinux/ss/services.c:is_ksu_transition"; do
             grep -q "${pair#*:}" "${pair%%:*}" || { echo "::error::manual hook ${pair#*:} missing in ${pair%%:*}"; exit 1; }
           done
+
           # KSUN Kbuild sed-patches kernel sources at parse time when these are absent. That races with
           # parallel compilation, so require them to be committed in the tree.
           chk() { grep -qF -- "$2" "$1" || { echo "::error::backport missing in $1: '$2' (Kbuild would patch it mid-build)"; exit 1; }; }
@@ -405,6 +412,7 @@ jobs:
             chk fs/Kconfig 'endmenu'
           fi
           echo "preflight OK"
+
       - name: Fetch faryx reference commit (SUSFS / Baseband-guard / Re:Kernel sources)
         if: ${{ inputs.enable_susfs || inputs.enable_bbg || inputs.enable_rekernel }}
         shell: bash
@@ -418,6 +426,7 @@ jobs:
           [ "$(git -C "$FX" rev-parse FETCH_HEAD)" = "$FARYX_SHA" ] || { echo "::error::fetched faryx commit is not $FARYX_SHA"; exit 1; }
           git -C "$FX" rev-parse --verify -q "$FARYX_SHA^" >/dev/null || { echo "::error::parent of $FARYX_SHA missing (shallow fetch)"; exit 1; }
           echo "faryx reference: $(git -C "$FX" log -1 --format='%h %an %ad %s' --date=short "$FARYX_SHA")"
+
           cat > "$RUNNER_TEMP/filter_hunks.py" <<'PY'
           #!/usr/bin/env python3
           """Reduce the faryx diff for fs/namespace.c to its SUSFS-owned changes.
@@ -453,6 +462,7 @@ jobs:
           print(f"kept {kept} of {len(hunks)} hunks, neutralized {neutralized} unrelated removal block(s)")
           PY
           python3 -c "import ast,sys; ast.parse(open('$RUNNER_TEMP/filter_hunks.py').read())"
+
       - name: Apply SUSFS (faryx core + KernelSU-Next glue patch from patches/)
         if: ${{ inputs.enable_susfs }}
         shell: bash
@@ -461,6 +471,7 @@ jobs:
           cd "$KDIR"
           FX="$RUNNER_TEMP/faryx"; P="$RUNNER_TEMP/patches"; mkdir -p "$P"
           fx() { git -C "$FX" diff "$FARYX_SHA^" "$FARYX_SHA" -- "$@"; }
+
           # 1) kernel side: new core files + SUS_MOUNT hunks of fs/namespace.c (unrelated reverts neutralized)
           fx fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h > "$P/susfs-new.diff"
           fx fs/namespace.c > "$P/namespace-full.diff"
@@ -468,6 +479,7 @@ jobs:
           python3 "$RUNNER_TEMP/filter_hunks.py" "$P/namespace-full.diff" "$P/namespace.diff"
           git apply --check --recount --whitespace=nowarn "$P/susfs-new.diff" "$P/namespace.diff"
           git apply --recount --whitespace=nowarn "$P/susfs-new.diff" "$P/namespace.diff"
+
           # 2) fs/Makefile: one deterministic line (the faryx hunk is not used)
           python3 - <<'PY'
           p = "fs/Makefile"; s = open(p).read()
@@ -475,12 +487,14 @@ jobs:
           assert line not in s, "fs/Makefile already has susfs.o"
           open(p, "w").write(s + ("" if s.endswith("\n") else "\n") + line)
           PY
+
           # 3) sanity: expected content landed, unrelated functions survived
           grep -q '^#define SUSFS_VERSION "v2.3.0"' include/linux/susfs.h || { echo "::error::unexpected SUSFS_VERSION"; exit 1; }
           grep -q '^struct work_struct susfs_extra_works' fs/susfs.c || { echo "::error::susfs_extra_works not defined in fs/susfs.c"; exit 1; }
           [ "$(grep -c 'susfs_get_non_sus_' fs/namespace.c)" -ge 2 ] || { echo "::error::SUS_MOUNT helpers missing in fs/namespace.c"; exit 1; }
           grep -q 'vfs_submount' fs/namespace.c && grep -q 'mntns_owner' fs/namespace.c || { echo "::error::unrelated functions were removed"; exit 1; }
           grep -q 'susfs.o' fs/Makefile || { echo "::error::fs/Makefile not updated"; exit 1; }
+
           # 4) KernelSU-Next side: the glue patch committed in this repo, applied to the pinned gitlink (working tree only, no commit)
           PATCH="$KDIR/$KSUN_GLUE_PATCH"
           [ "$(sha256sum "$PATCH" | cut -d' ' -f1)" = "$KSUN_GLUE_SHA256" ] || { echo "::error::glue patch checksum mismatch"; exit 1; }
@@ -494,6 +508,7 @@ jobs:
           grep -q 'susfs_init();' KernelSU-Next/kernel/core/init.c || { echo "::error::susfs_init() call missing in core/init.c"; exit 1; }
           grep -q 'susfs_try_umount(old_uid, new_uid)' KernelSU-Next/kernel/hook/setuid_hook.c || { echo "::error::try_umount call missing in setuid_hook.c"; exit 1; }
           echo "SUSFS applied: faryx $FARYX_SHA subset + KSUN glue $KSUN_GLUE_PATCH (sha256 $KSUN_GLUE_SHA256) on KSUN $(git -C KernelSU-Next rev-parse HEAD)"
+
       - name: Apply NoMount v2.3.0-720 (upstream maxsteeel/nomount + 4.4 compat patch)
         if: ${{ inputs.enable_nomount }}
         shell: bash
@@ -502,6 +517,7 @@ jobs:
           cd "$KDIR"
           NM="$RUNNER_TEMP/nomount-upstream"
           rm -rf "$NM"; mkdir -p "$NM"
+
           # 1) fetch the pinned upstream tag and prove it is the commit we reviewed
           git -C "$NM" init -q
           git -C "$NM" fetch -q --depth=1 "$NOMOUNT_REPO" "refs/tags/$NOMOUNT_TAG"
@@ -509,31 +525,38 @@ jobs:
           [ "$got" = "$NOMOUNT_SHA" ] || { echo "::error::upstream tag $NOMOUNT_TAG resolves to $got, expected $NOMOUNT_SHA"; exit 1; }
           git -C "$NM" checkout -q FETCH_HEAD
           echo "NoMount upstream: $(git -C "$NM" log -1 --format='%h %ad %s' --date=short)"
+
           # 2) kernel/src must hold exactly the four files this workflow knows how to wire
           have="$(ls "$NM/kernel/src" | sort | tr '\n' ' ')"
           [ "$have" = "Kconfig Makefile nomount.c nomount.h " ] || { echo "::error::unexpected files in upstream kernel/src: $have"; exit 1; }
           grep -qx "#define NOMOUNT_BASE_VERSION \"$NOMOUNT_PROTO\"" "$NM/kernel/src/nomount.h" \
             || { echo "::error::upstream nomount.h is not driver protocol $NOMOUNT_PROTO"; exit 1; }
+
           # 3) copy as plain files (no symlink: upstream's Makefile would otherwise walk up looking for a .git of the nomount repo)
           mkdir -p fs/nomount
           cp -f "$NM/kernel/src/Kconfig" "$NM/kernel/src/Makefile" "$NM/kernel/src/nomount.c" "$NM/kernel/src/nomount.h" fs/nomount/
+
           # 4) 4.4 compat port (exact-match edits; any miss aborts the build)
           cat > "$RUNNER_TEMP/nomount_44_compat.py" <<'PY'
           #!/usr/bin/env python3
           """Forward-port NoMount v2.3.0-720 (upstream maxsteeel/nomount kernel/src) to Linux 4.4.
+
           Every edit is an exact-string replacement that must match exactly once, otherwise this script exits non-zero.
           Usage: nomount_44_compat.py <dir containing nomount.c / nomount.h>"""
           import sys, os
+
           d = sys.argv[1]
           H = os.path.join(d, "nomount.h")
           C = os.path.join(d, "nomount.c")
           h = open(H).read()
           c = open(C).read()
+
           def rep(s, old, new, name):
               n = s.count(old)
               if n != 1:
                   sys.exit("compat patch '%s': expected exactly 1 match, found %d" % (name, n))
               return s.replace(old, new)
+
           # ---------------------------------------------------------------- nomount.h
           # 1) shims placed right before the existing '/* * Compat macros * */' block (all system headers are already included)
           h = rep(h, "/* * Compat macros * */\n", r'''/* * 4.4 compat shims (added by the Aegis CI port; upstream v2.3.0 supports >= 4.11) * */
@@ -553,8 +576,10 @@ jobs:
           #else
           #define NM_XATTR_INODE_ARG      , struct inode *inode
           #endif
+
           /* * Compat macros * */
           ''', "h:shims")
+
           # 2) nm_call_iterate
           h = rep(h, '''    if (fop->iterate_shared)
                   return fop->iterate_shared(file, ctx);
@@ -571,6 +596,7 @@ jobs:
                   return fop->iterate(file, ctx);
           #endif
               return -ENOTDIR;''', "h:nm_call_iterate")
+
           # 3) nm_get_nm_fop
           h = rep(h, '''    if (fop->iterate_shared == nm_hijacked_iterate_dir)
                   return container_of(fop, struct nm_dir_ops, fake_fop);
@@ -579,6 +605,7 @@ jobs:
                   return container_of(fop, struct nm_dir_ops, fake_fop);
           #endif
           #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)''', "h:nm_get_nm_fop")
+
           # ---------------------------------------------------------------- nomount.c
           # 4) get_link (4.5+) vs follow_link (4.4)
           c = rep(c, '''static const char *nm_get_link(struct dentry *dentry, struct inode *inode, struct delayed_call *done)
@@ -590,9 +617,11 @@ jobs:
               struct nm_inode_info *info = v_inode->i_private;
               struct inode *real_inode;
               if (unlikely(!info || !info->r_path.dentry)) return ERR_PTR(-ECHILD);
+
               real_inode = d_backing_inode(info->r_path.dentry);
               if (real_inode && real_inode->i_op && real_inode->i_op->follow_link)
                   return real_inode->i_op->follow_link(info->r_path.dentry, cookie);
+
               return ERR_PTR(-EINVAL);
           }
           #else
@@ -600,10 +629,12 @@ jobs:
           {''', "c:get_link open")
           c = rep(c, '''        return real_inode->i_op->get_link(target_dentry, real_inode, done);
               }
+
               return ERR_PTR(-EINVAL);
           }
           ''', '''        return real_inode->i_op->get_link(target_dentry, real_inode, done);
               }
+
               return ERR_PTR(-EINVAL);
           }
           #endif
@@ -617,6 +648,7 @@ jobs:
               .follow_link = nm_follow_link,
           #endif
           };''', "c:file_iops")
+
           # 5) xattr handlers
           c = rep(c, '''static int nm_xattr_get(const struct xattr_handler *handler, struct dentry *dentry, struct inode *inode, const char *name, void *buffer, size_t size FLAGS_ARG)
           {
@@ -626,6 +658,7 @@ jobs:
                   if (unlikely(!info || !info->r_path.dentry)) return -ENODATA;
                   return __vfs_getxattr(info->r_path.dentry, d_inode(info->r_path.dentry), xattr_full_name(handler, name), buffer, size FLAGS_VAL);
               }
+
               return proxy->orig->get(proxy->orig, dentry, inode, name, buffer, size FLAGS_VAL);
           }''', '''static int nm_xattr_get(const struct xattr_handler *handler, struct dentry *dentry NM_XATTR_INODE_ARG, const char *name, void *buffer, size_t size FLAGS_ARG)
           {
@@ -642,6 +675,7 @@ jobs:
                   return __vfs_getxattr(info->r_path.dentry, d_inode(info->r_path.dentry), xattr_full_name(handler, name), buffer, size FLAGS_VAL);
           #endif
               }
+
           #if LINUX_VERSION_CODE < KERNEL_VERSION(4, 9, 0)
               return proxy->orig->get(proxy->orig, dentry, name, buffer, size);
           #else
@@ -667,6 +701,7 @@ jobs:
               return proxy->orig->set(proxy->orig, IDMAP_CALL dentry, inode, name, buffer, size, flags);
           #endif
           }''', "c:xattr_set tail")
+
           # 5b) rename: 4.4 has rename (4 args) and rename2 (5 args, with flags); 4.9+ has a single rename with flags
           c = rep(c, '''static int nm_hijacked_rename(IDMAP_ARG struct inode *old_dir, struct dentry *old_dentry,
                                          struct inode *new_dir, struct dentry *new_dentry, unsigned int flags)
@@ -674,8 +709,10 @@ jobs:
               struct inode *old_inode = d_inode(old_dentry);
               struct inode *new_inode = d_inode(new_dentry);
               struct nm_dir_ops *iop;
+
               if ((old_inode && nm_inode_is_virtual(old_inode)) || (new_inode && nm_inode_is_virtual(new_inode)))
                   return -EPERM;
+
               iop = nm_get_nm_iop(smp_load_acquire(&old_dir->i_op));
               if (iop && iop->orig_iop && iop->orig_iop->rename)
                   return iop->orig_iop->rename(IDMAP_CALL old_dir, old_dentry, new_dir, new_dentry, flags);
@@ -688,8 +725,10 @@ jobs:
               struct inode *old_inode = d_inode(old_dentry);
               struct inode *new_inode = d_inode(new_dentry);
               struct nm_dir_ops *iop;
+
               if ((old_inode && nm_inode_is_virtual(old_inode)) || (new_inode && nm_inode_is_virtual(new_inode)))
                   return -EPERM;
+
               iop = nm_get_nm_iop(smp_load_acquire(&old_dir->i_op));
               if (iop && iop->orig_iop && iop->orig_iop->rename)
                   return iop->orig_iop->rename(IDMAP_CALL old_dir, old_dentry, new_dir, new_dentry, flags);
@@ -704,21 +743,26 @@ jobs:
               struct inode *old_inode = d_inode(old_dentry);
               struct inode *new_inode = d_inode(new_dentry);
               struct nm_dir_ops *iop;
+
               if ((old_inode && nm_inode_is_virtual(old_inode)) || (new_inode && nm_inode_is_virtual(new_inode)))
                   return -EPERM;
+
               iop = nm_get_nm_iop(smp_load_acquire(&old_dir->i_op));
               if (iop && iop->orig_iop && iop->orig_iop->rename)
                   return iop->orig_iop->rename(old_dir, old_dentry, new_dir, new_dentry);
               return -EPERM;
           }
+
           static int nm_hijacked_rename2(struct inode *old_dir, struct dentry *old_dentry,
                                           struct inode *new_dir, struct dentry *new_dentry, unsigned int flags)
           {
               struct inode *old_inode = d_inode(old_dentry);
               struct inode *new_inode = d_inode(new_dentry);
               struct nm_dir_ops *iop;
+
               if ((old_inode && nm_inode_is_virtual(old_inode)) || (new_inode && nm_inode_is_virtual(new_inode)))
                   return -EPERM;
+
               iop = nm_get_nm_iop(smp_load_acquire(&old_dir->i_op));
               if (iop && iop->orig_iop && iop->orig_iop->rename2)
                   return iop->orig_iop->rename2(old_dir, old_dentry, new_dir, new_dentry, flags);
@@ -734,6 +778,7 @@ jobs:
                   if (iop->rename2) ops->fake_iop.rename2 = nm_hijacked_rename2;
           #endif
           ''', "c:rename hookup")
+
           # 5c) lookup_one_len_unlocked (4.7+): emulate with the parent's i_mutex, never re-taking it when the caller already owns it
           h = rep(h, '''#else
           # define nm_lookup_one_len_unlocked lookup_one_len_unlocked
@@ -747,11 +792,13 @@ jobs:
           #error "NoMount 4.4 compat needs mutex owner tracking (CONFIG_MUTEX_SPIN_ON_OWNER or CONFIG_DEBUG_MUTEXES)"
           #endif
           }
+
           static inline struct dentry *nm_lookup_one_len_unlocked(const char *name, struct dentry *base, int len)
           {
               struct inode *dir = base->d_inode;
               struct dentry *res;
               bool mine;
+
               if (!dir) return ERR_PTR(-ENOENT);
               mine = nm_i_mutex_owned_by_me(dir);
               if (!mine) mutex_lock(&dir->i_mutex);
@@ -762,6 +809,7 @@ jobs:
           #else
           # define nm_lookup_one_len_unlocked lookup_one_len_unlocked
           #endif''', "h:lookup shim")
+
           # 6) directory file_operations / hijack: iterate_shared exists from 4.7
           c = rep(c, '''    .iterate_shared = nm_dir_iterate_dir,
           #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)
@@ -789,11 +837,13 @@ jobs:
                   if (fop->iterate_shared) ops->fake_fop.iterate_shared = nm_hijacked_iterate_dir;
           #endif
           #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 6, 0)''', "c:hijack fake_fop")
+
           open(H, "w").write(h)
           open(C, "w").write(c)
           print("NoMount 4.4 compat patch applied (%s)" % d)
           PY
           python3 "$RUNNER_TEMP/nomount_44_compat.py" fs/nomount
+
           # 5) wire into fs/Kconfig (before the last `endmenu`, as upstream setup.sh does) and fs/Makefile
           python3 - <<'PY'
           p = "fs/Makefile"; s = open(p).read()
@@ -809,6 +859,7 @@ jobs:
           grep -q 'nomount/' fs/Makefile || { echo "::error::fs/Makefile not updated"; exit 1; }
           grep -q 'NM_HAS_ITERATE_SHARED' fs/nomount/nomount.h || { echo "::error::compat patch not present in fs/nomount/nomount.h"; exit 1; }
           echo "NoMount applied: upstream $NOMOUNT_TAG ($(grep -E 'define NOMOUNT_BASE_VERSION' fs/nomount/nomount.h)) + 4.4 compat patch"
+
       - name: Apply Baseband-guard (faryx files + SELinux hunks)
         if: ${{ inputs.enable_bbg }}
         shell: bash
@@ -817,6 +868,7 @@ jobs:
           cd "$KDIR"
           FX="$RUNNER_TEMP/faryx"; P="$RUNNER_TEMP/patches"; mkdir -p "$P"
           [ ! -e Baseband-guard ] && [ ! -e security/baseband-guard ] || { echo "::error::Baseband-guard already present"; exit 1; }
+
           # Same layout as the commit: Baseband-guard/ at the tree root, reached through two symlinks.
           git -C "$FX" archive "$FARYX_SHA" Baseband-guard | tar -x -C "$KDIR"
           for f in Kconfig Makefile baseband_guard.c baseband_guard.h blkdev_helper.c blkdev_helper.h kernel_compat.h \
@@ -827,6 +879,7 @@ jobs:
           ln -s ../../../Baseband-guard/tracing/tracing.h security/selinux/include/bbg_tracing.h
           [ -f security/baseband-guard/Kconfig ] && [ -f security/selinux/include/bbg_tracing.h ] \
             || { echo "::error::Baseband-guard symlinks do not resolve"; exit 1; }
+
           # lineage-23.2-poplar carries "selinux: add legacy policy view for ksu": security.h declares a selinux_state that only has
           # .ss, which trips BBG's Makefile grep (BB_HAS_SELINUX_STATE) and then kernel_compat.h reads the non-existent
           # selinux_state.initialized (4.4 path). On this tree the flag is the global ss_initialized (avc_ss.h, already included for < 4.17).
@@ -838,11 +891,13 @@ jobs:
           open(p, "w").write(s.replace(old, new))
           PY
           grep -q 'return ss_initialized;' Baseband-guard/tracing/kernel_compat.h || { echo "::error::BBG selinux_initialized_compat not patched"; exit 1; }
+
           # objsec.h (bbg_cred in task_security_struct) and selinux/Makefile: the commit's own hunks.
           git -C "$FX" diff "$FARYX_SHA^" "$FARYX_SHA" -- security/selinux/include/objsec.h security/selinux/Makefile > "$P/bbg.diff"
           [ -s "$P/bbg.diff" ] || { echo "::error::empty faryx diff for Baseband-guard hunks"; exit 1; }
           git apply --check --recount --whitespace=nowarn "$P/bbg.diff"
           git apply --recount --whitespace=nowarn "$P/bbg.diff"
+
           # security/Makefile and security/Kconfig: one line each, same as the commit.
           python3 - <<'PY'
           for p, line in (("security/Makefile", "obj-$(CONFIG_BBG) += baseband-guard/\n"),
@@ -855,6 +910,7 @@ jobs:
           grep -q 'baseband-guard/' security/Makefile || { echo "::error::security/Makefile not updated"; exit 1; }
           grep -q 'baseband-guard/Kconfig' security/Kconfig || { echo "::error::security/Kconfig not updated"; exit 1; }
           echo "Baseband-guard applied: $(git -C "$FX" log -1 --format=%h "$FARYX_SHA") (BBG_BLOCK_BOOT/RECOVERY stay off)"
+
       - name: Apply Re:Kernel (faryx files)
         if: ${{ inputs.enable_rekernel }}
         shell: bash
@@ -884,6 +940,7 @@ jobs:
           grep -q 'rekernel/' drivers/net/Makefile || { echo "::error::drivers/net/Makefile not updated"; exit 1; }
           grep -q 'rekernel/Kconfig' drivers/net/Kconfig || { echo "::error::drivers/net/Kconfig not updated"; exit 1; }
           echo "Re:Kernel applied: $(wc -l < drivers/net/rekernel/rekernel.c) lines of driver"
+
       - name: Apply Re:Kernel binder/signal report call sites
         if: ${{ inputs.enable_rekernel }}
         shell: bash
@@ -895,19 +952,23 @@ jobs:
           cat > "$PS" <<'PY'
           #!/usr/bin/env python3
           """Aegis Mk1r6: add the Re:Kernel binder and signal report call sites (Linux 4.4.302, poplar_kddi).
+
           Faryx's drivers/net/rekernel/* (installed by the "Apply Re:Kernel" workflow step) builds and registers
           the netlink server, and exports:
               rekernel_report_no_binder_rpc_code(type, src_pid, src, dst_pid, dst, oneway, rpc_name)
               rekernel_report(reporttype, type, src_pid, src, dst_pid, dst, oneway, rpc_name, code)
           (enum report_type { BINDER, SIGNAL }; enum binder_type { REPLY, TRANSACTION, OVERFLOW };
            both declared in include/net/rekernel.h). Neither symbol has a kernel-side caller in that tree.
+
           This script adds three call sites, matching the upstream Sakion-Team/Re-Kernel "Integrate" reference
           (github.com/Sakion-Team/Re-Kernel, Integrate/README.md) adapted to call the faryx driver's exported
           API instead of duplicating its netlink/format-string code, and adapted to the exact anchors of THIS
           tree (confirmed against royd-jpg/android_kernel_sony_msm8998@lineage-22.2, Linux 4.4.302):
+
             drivers/android/binder.c   binder_transaction()   reply path       -> rekernel_report_no_binder_rpc_code(REPLY, ...)
             drivers/android/binder.c   binder_transaction()   transaction path -> rekernel_report(BINDER, TRANSACTION, ..., tr->code)
             kernel/signal.c            do_send_sig_info()                      -> rekernel_report(SIGNAL, sig, ...)
+
           Each call site is gated on cgroup_freezing(<dst>) before the call (the same condition
           rekernel_report()/rekernel_report_no_binder_rpc_code() check internally via frozen_task_group()), so the
           hot path (binder_transaction on a running, non-frozen target; every signal) costs one field read + one
@@ -916,6 +977,7 @@ jobs:
           indicate a stuck remote call that will show up as an ANR once the target thaws, and SIGKILL/SIGTERM/
           SIGABRT/SIGQUIT delivered to a frozen process either land as "killed while frozen" with no further
           signal history, or get silently coalesced; both are otherwise invisible without this report.
+
           Rate limiting: no additional limiter is added at the call sites. rekernel_report*() already gates on
           frozen_task_group(dst), which is false for the overwhelming majority of binder calls and signals (a
           target is only frozen while cached in the background), so reports are inherently rare events, not a
@@ -923,16 +985,22 @@ jobs:
           repeated wakeup attempts), add net_ratelimit()/printk_ratelimit() gating inside rekernel_send_netlink_message()
           in drivers/net/rekernel/rekernel.c rather than at these call sites, since that is where every report funnels
           through regardless of source.
+
           Every edit is an exact-string replacement that must match exactly once; nothing is written until all
           edits for all files have validated (two-phase, matching aegis_ksun_extra_hooks.py). Refuses to patch a
           tree that already carries these call sites.
+
           Usage: aegis_rekernel_hooks.py <kernel-tree>
           """
           import os, sys
+
           root = sys.argv[1]
+
           MARKERS = ("rekernel_report_no_binder_rpc_code(REPLY", "rekernel_report(BINDER, TRANSACTION",
                      "rekernel_report(SIGNAL")
+
           PLAN = []  # (path, new_content) -- nothing is written until every edit below has validated
+
           def edit(path, pairs):
               p = os.path.join(root, path)
               s = open(p).read()
@@ -945,6 +1013,7 @@ jobs:
                       sys.exit("rekernel-hooks: %s [%s]: expected exactly 1 match of the baseline anchor, found %d" % (path, name, n))
                   s = s.replace(old, new)
               PLAN.append((p, s))
+
           # --- drivers/android/binder.c ---------------------------------------------------------------------
           edit("drivers/android/binder.c", [
            ("include",
@@ -975,6 +1044,7 @@ jobs:
             "#endif\n",
            ),
           ])
+
           # --- kernel/signal.c --------------------------------------------------------------------------------
           edit("kernel/signal.c", [
            ("include",
@@ -994,6 +1064,7 @@ jobs:
             "\tif (lock_task_sighand(p, &flags)) {\n",
            ),
           ])
+
           for _p, _s in PLAN:
               open(_p, "w").write(_s)
           print("rekernel-hooks: applied binder reply + binder transaction + signal (SIGKILL/SIGTERM/SIGABRT/SIGQUIT) report call sites")
@@ -1018,6 +1089,7 @@ jobs:
           grep -q '^extern void rekernel_report(' include/net/rekernel.h || { echo "::error::include/net/rekernel.h lacks rekernel_report()"; exit 1; }
           grep -q '^extern void rekernel_report_no_binder_rpc_code(' include/net/rekernel.h || { echo "::error::include/net/rekernel.h lacks rekernel_report_no_binder_rpc_code()"; exit 1; }
           echo "Re:Kernel hooks applied: $(wc -l < "$ART/aegis-rekernel-hooks.patch") patch lines"
+
       - name: Install build dependencies
         shell: bash
         run: |
@@ -1030,6 +1102,7 @@ jobs:
             xz-utils lz4 zstd zip unzip git curl ca-certificates \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
+
       - name: Write toolchain helper
         shell: bash
         run: |
@@ -1090,6 +1163,7 @@ jobs:
             TC_ID="$id"; TC_BIN_DIR="$bindir"; TC_VERSION="$ver"
             return 0
           }
+
           # tc_aosp <rev>: verify the revision exists in prebuilts/clang, then tc_fetch it.
           tc_aosp() {
             local rev="$1" meta_url code
@@ -1105,6 +1179,7 @@ jobs:
             echo "::endgroup::"
             tc_fetch "aosp-$rev" "$CLANG_REPO/+archive/$CLANG_REF/clang-$rev.tar.gz" tar.gz ""
           }
+
           # tc_acquire <toolchain-name>
           tc_acquire() {
             local url fmt
@@ -1127,6 +1202,7 @@ jobs:
           }
           LIB
           bash -n "$RUNNER_TEMP/tc-lib.sh"
+
       - name: Acquire toolchain
         shell: bash
         run: |
@@ -1148,6 +1224,7 @@ jobs:
           } >> "$GITHUB_ENV"
           echo "$TC_BIN_DIR" >> "$GITHUB_PATH"
           echo "using toolchain $used: $TC_VERSION"
+
       - name: Configure (defconfig, brand, non-interactive) and verify
         shell: bash
         run: |
@@ -1162,6 +1239,7 @@ jobs:
           # shellcheck disable=SC1091
           source "$RUNNER_TEMP/make-args.sh"
           rm -rf out
+
           make "${MAKE_ARGS[@]}" "$DEFCONFIG" </dev/null
           # lineage-23.2-poplar's defconfig lacks these: without the masks silentoldconfig prompts and the build aborts.
           ./scripts/config --file out/.config --set-val LITTLE_CPU_MASK 15 --set-val BIG_CPU_MASK 240 \
@@ -1192,12 +1270,14 @@ jobs:
           # exactly <kernelversion><BRAND>.
           ./scripts/config --file out/.config --set-str LOCALVERSION "$BRAND" -d LOCALVERSION_AUTO
           make "${MAKE_ARGS[@]}" olddefconfig </dev/null
+
           # Resolution must be stable and prompt-free: a second pass changes nothing,
           # and silentoldconfig (run by the real build) must not need input.
           cp out/.config "$RUNNER_TEMP/config.pass1"
           make "${MAKE_ARGS[@]}" olddefconfig </dev/null
           cmp -s out/.config "$RUNNER_TEMP/config.pass1" || { echo "::error::config not stable across olddefconfig passes"; diff "$RUNNER_TEMP/config.pass1" out/.config | head -40; exit 1; }
           make "${MAKE_ARGS[@]}" silentoldconfig </dev/null
+
           if EMPTY="$(grep -nE '^CONFIG_[A-Za-z0-9_]+=$' out/.config)"; [ -n "$EMPTY" ]; then
             echo "::error::empty config values (would prompt): $(echo "$EMPTY" | tr '\n' ' ')"; exit 1
           fi
@@ -1247,6 +1327,7 @@ jobs:
             mustnot 'CONFIG_REKERNEL=[ym]'
           fi
           grep -E '^(# )?CONFIG_(KSU|NOMOUNT|BBG|REKERNEL|MACH_SONY_|BUILD_ARM64_APPENDED|LOCALVERSION)' out/.config
+
       - name: Validate SUSFS configuration and source call paths
         if: ${{ inputs.enable_susfs }}
         shell: bash
@@ -1269,6 +1350,7 @@ jobs:
           grep -qF 'susfs_dispatch(cmd, arg)' KernelSU-Next/kernel/supercall/supercall.c
           grep -qx 'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=n\|# CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS is not set' out/.config
           echo "SUSFS validation OK"
+
       - name: Verify toolchain resolution (compiler, linker, GNU cross tools)
         shell: bash
         run: |
@@ -1307,6 +1389,7 @@ jobs:
             say "$(printf '%-34s : %s' "$t" "$p")"
           done
           say "HOSTCC              : $(command -v gcc)  ($(gcc --version | sed -n '1p'))"
+
       - name: Build poplar_kddi DTB and Image.gz-dtb (poplar_kddi DTB only)
         shell: bash
         run: |
@@ -1317,6 +1400,7 @@ jobs:
           # shellcheck disable=SC1091
           source "$RUNNER_TEMP/tc-lib.sh"
           : > "$ART/build.log"
+
           build() {
             local jobs; jobs="$(nproc)"
             {
@@ -1330,10 +1414,12 @@ jobs:
             } 2>&1 | tee -a "$ART/build.log"
             return "${PIPESTATUS[0]}"
           }
+
           if build; then
             echo "BUILD_TC=$TC_USED" >> "$GITHUB_ENV"
             exit 0
           fi
+
           echo "::warning::build failed with toolchain $TC_USED"
           # Automatic fallback exists only for the 'aosp' selection (AOSP r547379 -> r536225).
           if [ "$TC_PRIMARY" != "aosp" ] || [ "$TC_USED" = "aosp-$CLANG19_REV" ]; then
@@ -1350,12 +1436,14 @@ jobs:
           build || { echo "::error::build failed with fallback clang $CLANG19_REV"; exit 1; }
           echo "TC_USED=$TC_ID" >> "$GITHUB_ENV"
           echo "BUILD_TC=$TC_ID" >> "$GITHUB_ENV"
+
       - name: Verify outputs, brand and collect artifacts
         shell: bash
         run: |
           set -euo pipefail
           cd "$KDIR"
           B=out/arch/arm64/boot
+
           mapfile -t ALL_DTB < <(find -L "$B/dts" -name '*.dtb' | sort)
           mapfile -t KDDI_DTB < <(find -L "$B/dts" -name '*poplar_kddi*.dtb' | sort)
           echo "all dtbs     : ${ALL_DTB[*]:-none}"
@@ -1363,6 +1451,7 @@ jobs:
           [ "${#KDDI_DTB[@]}" -eq 1 ] || { echo "::error::expected exactly 1 poplar_kddi DTB, found ${#KDDI_DTB[@]}"; exit 1; }
           [ "$(basename "${KDDI_DTB[0]}")" = "$DTB_NAME" ] || { echo "::error::unexpected DTB ${KDDI_DTB[0]}"; exit 1; }
           [ "${#ALL_DTB[@]}" -eq 1 ] || { echo "::error::Image.gz-dtb would append ${#ALL_DTB[@]} DTBs, expected only poplar_kddi"; exit 1; }
+
           if [ ! -s "$B/Image.gz" ] || [ ! -s "$B/Image.gz-dtb" ]; then
             echo "::error::Image.gz / Image.gz-dtb missing"; exit 1
           fi
@@ -1370,6 +1459,7 @@ jobs:
           [ "$tot" -eq $((gz + dtb)) ] || { echo "::error::Image.gz-dtb size $tot != Image.gz $gz + dtb $dtb"; exit 1; }
           head -c "$gz" "$B/Image.gz-dtb" | cmp - "$B/Image.gz" || { echo "::error::Image.gz-dtb does not start with Image.gz"; exit 1; }
           tail -c "$dtb" "$B/Image.gz-dtb" | cmp - "${KDDI_DTB[0]}" || { echo "::error::Image.gz-dtb does not end with the poplar_kddi DTB"; exit 1; }
+
           # Brand: kernel.release must end with the brand; the linked vmlinux must carry it too.
           KREL="$(cat out/include/config/kernel.release)"
           echo "kernel.release: $KREL"
@@ -1382,6 +1472,7 @@ jobs:
           grep -qF -- "#$KBUILD_BUILD_VERSION " "$ART/linux_version.txt" || { echo "::error::version string lacks '#$KBUILD_BUILD_VERSION'"; exit 1; }
           grep -qF -- "$KBUILD_BUILD_TIMESTAMP" "$ART/linux_version.txt" || { echo "::error::version string lacks timestamp '$KBUILD_BUILD_TIMESTAMP'"; exit 1; }
           if grep -q 'JustinLin099' "$ART/linux_version.txt"; then echo "::error::JustinLin099 in vmlinux version string"; exit 1; fi
+
           # Toolchain actually used: compile.h records the compiler; every .cmd file records the tool the build invoked.
           CC_LINE="$(grep -m1 'LINUX_COMPILER' out/include/generated/compile.h 2>/dev/null || true)"
           if [ -z "$CC_LINE" ]; then
@@ -1394,11 +1485,13 @@ jobs:
             echo "tools invoked by the build (first word of each cmd_ line; host tools in scripts/ excluded; count tool):"
             find out -name '.*.cmd' -not -path 'out/scripts/*' -exec awk 'FNR==1 && $2==":=" {print $3}' {} + | sort | uniq -c | sort -rn | sed -n '1,25p'
           } | tee "$ART/tools-invoked.txt"
+
           if [ "$ENABLE_KSUN" = "true" ]; then
             grep -qE ' [Tt] ksu_' out/System.map || { echo "::error::no ksu_* symbols linked into vmlinux"; exit 1; }
             grep -qE ' [Tt] ksu_handle_(execveat|sys_reboot|faccessat|stat)' out/System.map \
               || { echo "::error::manual hook entry points not linked"; exit 1; }
           fi
+
           if [ "$ENABLE_SUSFS" = "true" ]; then
             # Expected symbols follow the resolved .config: fs/susfs.c compiles each feature only under its own option.
             cfg_y() { grep -qx "CONFIG_$1=y" out/.config; }
@@ -1438,11 +1531,13 @@ jobs:
             echo "ksun head: $(git -C KernelSU-Next log -1 --format='%h %s' 2>/dev/null || echo n/a)"
           } > "$ART/features.txt"
           cat "$ART/features.txt"
+
           cp "$B/Image.gz" "$B/Image.gz-dtb" "$ART/"
           cp "${KDDI_DTB[0]}" "$ART/"
           cp out/.config "$ART/resolved.config"
           git -C "$KDIR" submodule status KernelSU-Next > "$ART/ksun_submodule.txt" || true
           echo "$KERNEL_SHA" > "$ART/kernel_head_sha.txt"
+
       - name: Hook-coverage gate (patch / hook site / compiled / linked -> hook-coverage.json)
         shell: bash
         env:
@@ -1454,12 +1549,15 @@ jobs:
           cat > "$GATE" <<'PY'
           #!/usr/bin/env python3
           """Aegis hook-coverage gate (shared by the Mk1r6 and Mk2a13 workflows).
+
           Reads the patched + built kernel tree and writes $ART/hook-coverage.json, hook-coverage.md and (if set)
           $GITHUB_STEP_SUMMARY.  Evidence per feature, all derived from the tree and the build output:
+
             patch_applied   expected call-site/declaration counts in the patched source
             hook_site_found the call sits inside the intended function (new hooks) / counts match (pre-existing hooks)
             compiled        the compiled object (out/<file>.o) carries the hook symbol
             linked          the hook symbol is defined in out/System.map AND the object references it
+
           Classes (the "class" field):
             required   gate: the feature has a real kernel-side implementation in this tree and MUST be
                        patch_applied, hook_site_found, compiled AND linked. Any False on an enabled required
@@ -1478,6 +1576,7 @@ jobs:
                        the workflow stops and waits for a human decision. (No feature in this run is blocked --
                        this class exists so a future required feature that turns out to be unsafe fails loudly
                        instead of being silently downgraded to advisory.)
+
           Evidence is compile/link level only. "runtime_active" is always null here: this gate runs in CI, not on
           a device, and whether a report is ever actually emitted (e.g. a binder call reaching a frozen process)
           is unknown until someone boots the kernel and exercises that path. Nothing here proves boot, device
@@ -1485,21 +1584,25 @@ jobs:
           Run with:  python3 -I aegis_hook_coverage.py
           """
           import json, os, re, subprocess, sys, pathlib
+
           P = os.environ["AEGIS_PROJECT"]                       # MK1R6 | MK2A13
           K = pathlib.Path(os.environ["KDIR"])
           ART = pathlib.Path(os.environ["ART"])
           OUT = K / "out"
           T = lambda n: os.environ.get(n, "false").strip().lower() == "true"
           E = lambda n, d="": os.environ.get(n, d)
+
           _cache = {}
           def text(rel):
               p = K / rel
               if rel not in _cache:
                   _cache[rel] = p.read_text(errors="replace") if p.is_file() else None
               return _cache[rel]
+
           def count(rel, needle):
               s = text(rel)
               return -1 if s is None else s.count(needle)
+
           def in_function(rel, start_re, needle):
               s = text(rel)
               if s is None:
@@ -1509,9 +1612,11 @@ jobs:
                   return False
               end = s.find("\n}\n", m.end())
               return end != -1 and needle in s[m.start():end]
+
           SYSMAP = (OUT / "System.map").read_text(errors="replace") if (OUT / "System.map").is_file() else ""
           def sysmap_has(sym):
               return re.search(r" [Tt] %s$" % re.escape(sym), SYSMAP, re.M) is not None
+
           _obj = {}
           def obj_path(rel_o):
               return OUT / rel_o
@@ -1522,6 +1627,7 @@ jobs:
               if rel_o not in _obj:
                   _obj[rel_o] = p.read_bytes()
               return (b"\x00" + sym.encode() + b"\x00") in _obj[rel_o]
+
           def ksun_obj(rel_src_in_kernel):
               """object of a KernelSU-Next kernel/ source, wherever the tree maps it."""
               stem = rel_src_in_kernel[:-2] + ".o"
@@ -1530,6 +1636,7 @@ jobs:
                       return base + "/" + stem
               hits = list((OUT / "drivers").rglob(os.path.basename(stem))) if (OUT / "drivers").is_dir() else []
               return str(hits[0].relative_to(OUT)) if hits else "drivers/kernelsu/" + stem
+
           def callers_outside(sym_call, exclude=()):
               """files in the kernel tree (not out/, not the excluded paths) containing the literal call text."""
               dirs = [d for d in ("fs", "kernel", "mm", "security", "include", "drivers", "net", "lib", "ipc", "init",
@@ -1537,6 +1644,7 @@ jobs:
               r = subprocess.run(["grep", "-rIlF", "-e", sym_call, "--include=*.c", "--include=*.h"] + dirs,
                                  cwd=K, capture_output=True, text=True)
               return sorted(f for f in r.stdout.split() if f not in exclude and not f.startswith("out/"))
+
           features = []
           def add(name, *, enabled=True, required=True, klass=None, patch=False, site=False, compiled=False,
                   linked=False, verification="", status=None, group=""):
@@ -1553,6 +1661,7 @@ jobs:
                                    enabled=enabled, status=st, patch_applied=bool(patch), hook_site_found=bool(site),
                                    compiled=bool(compiled), linked=bool(linked), runtime_active=None,
                                    verification=verification))
+
           def hook(name, group, *, src, func=(), obj, syms, enabled=True, required=True, klass=None, extra_ok=True, note=""):
               """src: [(file, literal, exact_count)]; func: [(file, start_re, literal)];
                  obj: [(object.o, symbol)]; syms: [System.map symbols]."""
@@ -1578,6 +1687,7 @@ jobs:
                   notes.append(note)
               add(name, enabled=enabled, required=required, klass=klass, patch=patch, site=site, compiled=comp,
                   linked=link, verification="; ".join(notes), group=group)
+
           def blocker_report(name, *, revision, target, blocker, evidence, attempted, reason, decision):
               """Emit a full blocker report and register the feature as class=blocked (always fails the gate).
                  Never auto-disables the feature -- the workflow stops and a human decides what happens next."""
@@ -1592,7 +1702,9 @@ jobs:
               print(text_)
               add(name, klass="blocked", required=True, status="blocked",
                   verification="BLOCKED, see hook-coverage.md blocker report -- " + text_.replace("\n", " ").strip())
+
           SUSFS = T("ENABLE_SUSFS"); KSUN = T("ENABLE_KSUN"); NM = T("ENABLE_NOMOUNT")
+
           # ---------------------------------------------------------------- SUSFS: core + wired features -----------
           if SUSFS:
               add("susfs_core", group="susfs", patch=text("fs/susfs.c") is not None,
@@ -1602,6 +1714,7 @@ jobs:
                                % (obj_has("fs/susfs.o", "susfs_init"), sysmap_has("susfs_init")))
           else:
               add("susfs_core", enabled=False, group="susfs")
+
           # sus_mount: the hook sites are the SUSFS hunks in fs/namespace.c; evidence = literal reference in the source
           # (>=1, the hunk count is not pinned), object reference and linked definition.
           if SUSFS:
@@ -1613,6 +1726,7 @@ jobs:
                                "System.map %s it" % (n_ns, "has" if comp else "LACKS", "has" if sysmap_has("susfs_get_non_sus_mnt_id_from_mnt") else "LACKS"))
           else:
               add("sus_mount", enabled=False, group="susfs")
+
           if SUSFS:
               # try_umount: caller lives in KernelSU-Next (setuid path); find it instead of assuming the layout.
               caller = None
@@ -1632,6 +1746,7 @@ jobs:
                   % (caller, o, "has" if comp else "LACKS", "has" if sysmap_has("susfs_try_umount") else "LACKS"))
           else:
               add("try_umount", enabled=False, group="susfs")
+
           # ---------------------------------------------------------------- SUSFS: sub-features known to be inert --
           ADV = [
               ("sus_path",       "susfs_is_inode_sus_path(",                    "susfs_is_inode_sus_path"),
@@ -1663,6 +1778,7 @@ jobs:
                   verification="call sites in: %s" % ", ".join(files[:6]))
           for nm_, call, sym in ADV:
               advisory(nm_, call, sym, SUSFS, "susfs", "SUSFS userspace/kernel feature accepted but not hooked in this tree")
+
           # ---------------------------------------------------------------- KernelSU-Next ----------------------------
           if P == "MK2A13":
               EXIST = [
@@ -1705,6 +1821,7 @@ jobs:
               add("ksun_manual_hooks", enabled=KSUN, group="kernelsu-next", patch=not miss, site=not miss,
                   compiled=not miss, linked=not miss,
                   verification="System.map %s" % ("has all of: " + ", ".join(syms) if not miss else "LACKS " + ", ".join(miss)))
+
           # ---------------------------------------------------------------- Re:Kernel (Mk1r6 only) ------------------
           # Binder and signal reporting are REQUIRED here: aegis_rekernel_hooks.py adds real call sites
           # (drivers/android/binder.c binder_transaction() reply + transaction paths; kernel/signal.c
@@ -1738,6 +1855,7 @@ jobs:
               else:
                   add("rekernel_binder_report", enabled=False, group="rekernel")
                   add("rekernel_signal_report", enabled=False, group="rekernel")
+
           # ---------------------------------------------------------------- NoMount driver / metamodule ------------
           if NM:
               proto = E("NOMOUNT_PROTO", "23"); tag = E("NOMOUNT_TAG", "v2.3.0-720"); sha = E("NOMOUNT_SHA")
@@ -1770,6 +1888,7 @@ jobs:
                   + "; metamodule source = maxsteeel/nomount %s module/ dir (module.prop version=%s)" % (tag, mm_ver))
           else:
               add("nomount_driver_metamodule_compat", enabled=False, group="nomount")
+
           # ---------------------------------------------------------------- write reports ---------------------------
           fails = [f for f in features if f["required"] and f["status"] in ("fail", "blocked")]
           blocked = [f for f in features if f["klass"] == "blocked"]
@@ -1833,6 +1952,7 @@ jobs:
           # never silently dropped. A class=blocked feature also fails the build and prints a full
           # blocker report instead of being auto-disabled.
           python3 -I "$GATE"
+
       - name: Package AnyKernel3 ZIP (final product)
         shell: bash
         run: |
@@ -1841,6 +1961,7 @@ jobs:
           KREL="$(cat "$KDIR/out/include/config/kernel.release")"
           AKSRC="$RUNNER_TEMP/ak3-src"; STAGE="$RUNNER_TEMP/ak3-stage"
           rm -rf "$AKSRC" "$STAGE"; mkdir -p "$STAGE" "$DIST"
+
           git clone --depth=1 --branch "$IN_AK3_REF" "$AK3_REPO" "$AKSRC"
           echo "AnyKernel3 $IN_AK3_REF @ $(git -C "$AKSRC" rev-parse HEAD)" | tee "$ART/anykernel3-commit.txt"
           for f in META-INF tools modules patch ramdisk LICENSE; do
@@ -1849,8 +1970,10 @@ jobs:
           done
           [ -f "$STAGE/tools/ak3-core.sh" ] || { echo "::error::tools/ak3-core.sh missing"; exit 1; }
           [ -f "$STAGE/META-INF/com/google/android/update-binary" ] || { echo "::error::update-binary missing"; exit 1; }
+
           # Kernel payload: DTB is already appended, so no separate dtb file is shipped.
           cp "$B/Image.gz-dtb" "$STAGE/Image.gz-dtb"
+
           KSU_LABEL="no root"
           if [ "$ENABLE_KSUN" = "true" ]; then KSU_LABEL="KernelSU-Next"; fi
           if [ "$ENABLE_SUSFS" = "true" ]; then KSU_LABEL="${KSU_LABEL} + SUSFS"; fi
@@ -1876,18 +1999,22 @@ jobs:
           supported.patchlevels=
           supported.vendorpatchlevels=
           '; } # end properties
+
           ### AnyKernel install
           BLOCK=boot;
           IS_SLOT_DEVICE=0;
           RAMDISK_COMPRESSION=auto;
           PATCH_VBMETA_FLAG=auto;
+
           # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
           . tools/ak3-core.sh;
+
           # boot install: kernel swap only, ramdisk is repacked untouched
           dump_boot;
           write_boot;
           AK3SH
           sh -n "$STAGE/anykernel.sh" || { echo "::error::generated anykernel.sh has a syntax error"; exit 1; }
+
           FEAT=""
           if [ "$ENABLE_KSUN" != "true" ]; then FEAT="${FEAT}-noksu"; fi
           if [ "$ENABLE_SUSFS" = "true" ]; then FEAT="${FEAT}-susfs"; fi
@@ -1898,6 +2025,7 @@ jobs:
           ZIP="$DIST/$ZIPNAME"
           rm -f "$ZIP"
           ( cd "$STAGE" && zip -r9 -X "$ZIP" . )
+
           # Verify the ZIP: integrity, required members, and byte-identity of the packed kernel.
           unzip -tq "$ZIP"
           LIST="$(unzip -Z1 "$ZIP")"
@@ -1907,6 +2035,7 @@ jobs:
           done
           unzip -p "$ZIP" Image.gz-dtb | cmp - "$B/Image.gz-dtb" || { echo "::error::packed Image.gz-dtb differs from build output"; exit 1; }
           if printf '%s\n' "$LIST" | grep -qE '(^|/)(Image|dtb)$'; then echo "::error::stray Image/dtb in ZIP"; exit 1; fi
+
           ( cd "$DIST" && sha256sum "$ZIPNAME" ) | tee "$ART/zip.sha256"
           # Whole-artifact checksum manifest (kernel files + ZIP)
           ( cd "$ART" && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > "$RUNNER_TEMP/SHA256SUMS" )
@@ -1917,6 +2046,7 @@ jobs:
             echo "ZIP_NAME=$ZIPNAME"
           } >> "$GITHUB_ENV"
           unzip -l "$ZIP"
+
       - name: Summary
         if: always()
         shell: bash
@@ -1947,6 +2077,7 @@ jobs:
             fi
             if [ -f "$ART/zip.sha256" ]; then echo '```'; cat "$ART/zip.sha256"; echo '```'; fi
           } >> "$GITHUB_STEP_SUMMARY"
+
       # Final product: ONE unzipped file (actions/upload-artifact@v7, archive: false).
       - name: Upload AnyKernel3 ZIP
         if: ${{ success() }}
