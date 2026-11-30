@@ -2,6 +2,24 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 
 # ─────────────────────────────────────────────────────────────────────────────
 # VERSION HISTORY
+# v.20261130-r3p — r3o's six hand-rolled SUSFS hook sites (sus_path in fs/namei.c lookup_fast/walk_component/
+#   do_last + fs/readdir.c filldir/filldir64, sus_kstat in fs/stat.c, open_redirect in fs/open.c, spoof_uname in
+#   kernel/sys.c, spoof_cmdline in fs/proc/cmdline.c, sus_map in fs/proc/task_mmu.c) are REMOVED after a reported
+#   bootloop. Checked against faryx's own a9b98d40 integration commit (the actual diff, not just its commit
+#   message): faryx wires NONE of these six anywhere -- fs/namei.c's only change there is unrelated to sus_path
+#   (an unstatic export), kernel/sys.c's only change wires ksu_handle_setresuid (not spoof_uname), and
+#   fs/readdir.c / fs/proc/cmdline.c / fs/proc/task_mmu.c are untouched by faryx entirely. The function bodies for
+#   all six exist in fs/susfs.c (susfs_is_inode_sus_path, susfs_spoof_uname, susfs_sus_kstat_spoof_generic_fillattr,
+#   susfs_open_redirect_spoof_*, susfs_spoof_cmdline_or_bootconfig, SUSFS_IS_INODE_SUS_MAP) but are genuinely dead
+#   code in faryx's shipped, presumably-booting kernel -- there was no "original faryx hook" for these to copy;
+#   r3o's hooks for them were invented from scratch. lookup_fast/walk_component/do_last run on every single VFS
+#   path lookup from the earliest moment of boot, making them the prime suspect for the bootloop; AS_FLAGS_SUS_PATH
+#   (bit 33 of inode->i_state, set by faryx's own susfs_add_sus_path()/susfs_run_sus_path_loop(), unmodified) was
+#   checked and does not collide with any real I_* flag in this kernel's fs.h (highest defined is I_SYNC_QUEUED,
+#   bit 17), ruling that out as a contributing cause. Only sus_mount (fs/namespace.c, faryx's own 279-line hunk)
+#   and try_umount (KernelSU-Next's own glue) are real, kernel-call-site-backed and remain gated; the other six are
+#   accepted into Kconfig (harmless, matching faryx's own behaviour exactly) but enforce nothing. The "Apply SUSFS
+#   kernel hook sites" step, its six-row gate entries, and the matching Preflight/Validate SUSFS checks are gone.
 # v.20261130-r3o — Full refactor. r3n aborted in "Apply SUSFS kernel hook sites" and, once that was fixed, could not
 #   have built at all. Root causes, each checked against the real branch sources / the Mk2r2 workflow:
 #   HOOK STEP
@@ -376,28 +394,6 @@ jobs:
             grep -q 'select THREAD_INFO_IN_TASK' arch/arm64/Kconfig \
               || { echo "::error::arm64 does not select THREAD_INFO_IN_TASK; KSU_SUSFS cannot be enabled"; exit 1; }
             grep -q '^config COMPAT$' arch/arm64/Kconfig || { echo "::error::arm64 has no COMPAT option; filldir64() cannot be hooked"; exit 1; }
-            # Early-fail probes for the hook step (the hook script itself is the strict, exact-once check). All are literals from inside the target
-            # function bodies or, for the two functions whose body this tree backported, the definition prefix the
-            # whole-function rewrite keys on. Includes are NOT probed: the patcher inserts its own after the first
-            # #include line. A miss fails before any file is touched.
-            while IFS= read -r probe; do
-              grep -qF -- "${probe#*:}" "${probe%%:*}" \
-                || { echo "::error::SUSFS hook probe missing in ${probe%%:*}: '${probe#*:}'"; exit 1; }
-            done <<'PROBES'
-          fs/namei.c:static int lookup_fast(struct nameidata *nd,
-          fs/namei.c:if (negative)
-          fs/namei.c:path_put_conditional(struct path *path, struct nameidata *nd)
-          fs/namei.c:err = should_follow_link(nd, &path, flags & WALK_GET, inode, seq);
-          fs/namei.c:static int do_last(struct nameidata *nd,
-          fs/namei.c:finish_lookup:
-          fs/readdir.c:buf->error = verify_dirent_name(name, namlen);
-          fs/stat.c:stat->blocks = inode->i_blocks;
-          fs/open.c:fd = get_unused_fd_flags(flags);
-          kernel/sys.c:if (copy_to_user(name, &tmp, sizeof(tmp)))
-          fs/proc/cmdline.c:seq_printf(m, "%s\n", saved_command_line);
-          fs/proc/task_mmu.c:show_vma_header_prefix(m,
-          fs/proc/task_mmu.c:smaps_walk.private = mss;
-          PROBES
           fi
 
           # GKI/kprobe-only symbols must not be set for this 4.4 kernel.
@@ -634,477 +630,6 @@ jobs:
           grep -q 'susfs_init();' KernelSU-Next/kernel/core/init.c || { echo "::error::susfs_init() call missing in core/init.c"; exit 1; }
           grep -q 'susfs_try_umount(old_uid, new_uid)' KernelSU-Next/kernel/hook/setuid_hook.c || { echo "::error::try_umount call missing in setuid_hook.c"; exit 1; }
           echo "SUSFS applied: faryx $FARYX_SHA subset + KSUN glue $KSUN_GLUE_PATCH_SEL (sha256 $KSUN_GLUE_SHA256_SEL) on KSUN $(git -C KernelSU-Next rev-parse HEAD)"
-
-      - name: Apply SUSFS kernel hook sites
-        if: ${{ inputs.enable_susfs }}
-        shell: bash
-        run: |
-          set -Eeuo pipefail
-          cd "$KDIR"
-          mkdir -p "$ART"
-          PS="$RUNNER_TEMP/aegis_susfs_hooks.py"
-          cat > "$PS" <<'PY'
-          #!/usr/bin/env python3
-          """Aegis Mk2r3: add the kernel-side call site for every SUSFS feature (Linux 4.4.302, poplar_kddi).
-
-          The SUSFS v2.3.0 core carries the data structures and decision helpers for all nine approved options, but the
-          only VFS call site it brings is SUS_MOUNT (fs/namespace.c, applied by the "Apply SUSFS" step) and try_umount
-          (KernelSU-Next glue).  This script adds the rest.  The SUSFS core itself (fs/susfs.c, include/linux/susfs*.h) is
-          NOT modified except for one appended readdir helper, which is taken as given.
-
-            sus_path        fs/namei.c       lookup_fast()      RCU: -ENOENT after seq validation; ref-walk: drop refs, -ENOENT
-                                             walk_component()   closes the uncached lookup_slow() window
-                                             do_last()          closes the uncached final-component open() window
-                            fs/readdir.c     filldir(), filldir64()  entry dropped from the listing
-            sus_kstat       fs/stat.c        generic_fillattr()
-            open_redirect   fs/open.c        do_sys_open()      target swapped before do_filp_open()
-            spoof_uname     kernel/sys.c     SYSCALL_DEFINE1(newuname)   inserted before copy_to_user(); override_*() kept
-            spoof_cmdline   fs/proc/cmdline.c cmdline_proc_show()        inserted before seq_printf(); gated on its static key
-            sus_map         fs/proc/task_mmu.c show_map_vma() (static void) + show_smap() (SEQ_SKIP)
-
-          Rules this script keeps:
-            * Two-phase: every anchor must match exactly once and every post-check must hold before a byte is written.
-            * Hooks are inserted INSIDE the function definition found by def_window(); a forward declaration can never match.
-            * Hooks go before the first statement that follows a declaration block, never between declarations.
-            * Includes go after the last top-level #include of the leading include block, so prototypes always see their types.
-            * No re.sub() replacement templates: nothing here is passed through backslash-escape processing.
-            * susfs_is_inode_sus_path() dereferences inode->i_mapping, so every call is guarded by an inode NULL check.
-          Usage: aegis_susfs_hooks.py <kernel-tree>
-          """
-          import os, re, sys
-
-          root = sys.argv[1]
-          TEXT, NEW = {}, {}
-
-
-          def get(rel):
-              """Working copy: a pending edit wins, otherwise the on-disk text is loaded once."""
-              if rel in NEW:
-                  return NEW[rel]
-              if rel not in TEXT:
-                  p = os.path.join(root, rel)
-                  if not os.path.isfile(p):
-                      sys.exit("::error::missing file: %s" % rel)
-                  with open(p, encoding="utf-8", errors="surrogateescape") as f:
-                      TEXT[rel] = f.read()
-              return TEXT[rel]
-
-
-          def disk(rel):
-              with open(os.path.join(root, rel), encoding="utf-8", errors="surrogateescape") as f:
-                  return f.read()
-
-
-          def have(rel):
-              return os.path.isfile(os.path.join(root, rel))
-
-
-          def put(rel, txt):
-              NEW[rel] = txt
-
-
-          def die(rel, anchor, why):
-              print("::error::%s: %s (anchor: %r)" % (rel, why, anchor), file=sys.stderr)
-              toks = [t for t in re.split(r"[^A-Za-z0-9_]+", anchor) if len(t) > 3]
-              if toks and have(rel):
-                  shown = 0
-                  for n, ln in enumerate(get(rel).split("\n"), 1):
-                      if toks[0] in ln:
-                          print("  %s:%d: %s" % (rel, n, ln.strip()[:140]), file=sys.stderr)
-                          shown += 1
-                          if shown >= 8:
-                              break
-              sys.exit(1)
-
-
-          def def_window(txt, func_re):
-              """Span of the function *definition* body, skipping any forward declaration.
-              Each match is followed to the first '{' or ';'; only a '{' is a definition.  The window ends at the first
-              column-0 closing brace (or EOF)."""
-              for m in re.finditer(func_re, txt, re.M):
-                  i = m.end()
-                  while i < len(txt) and txt[i] not in "{;":
-                      i += 1
-                  if i < len(txt) and txt[i] == "{":
-                      end = txt.find("\n}\n", i)
-                      return i, (end if end >= 0 else len(txt))
-              return None
-
-
-          def in_def(rel, func_re, needle, block, after=False, label=""):
-              """Insert `block` before (or after) the single line containing `needle` inside the definition of func_re."""
-              txt = get(rel)
-              w = def_window(txt, func_re)
-              if w is None:
-                  die(rel, func_re, "%s: no function definition found" % label)
-              a, b = w
-              lines = txt[a:b].split("\n")
-              hits = [i for i, ln in enumerate(lines) if needle in ln]
-              if len(hits) != 1:
-                  die(rel, needle, "%s: needle matched %d lines inside the function (want exactly 1)" % (label, len(hits)))
-              at = hits[0] + (1 if after else 0)
-              lines[at:at] = block.split("\n")
-              put(rel, txt[:a] + "\n".join(lines) + txt[b:])
-
-
-          def once_text(rel, old, new, label=""):
-              """Exact multi-line replacement; `old` must occur exactly once.  No regex, no escape processing."""
-              txt = get(rel)
-              n = txt.count(old)
-              if n != 1:
-                  die(rel, old.strip().split("\n")[0], "%s: anchor text occurs %d times (want exactly 1)" % (label, n))
-              put(rel, txt.replace(old, new, 1))
-
-
-          def inc(rel, *lines):
-              """Insert lines after the last top-level #include of the leading include block (stops at the first real code)."""
-              txt = get(rel)
-              off, last, depth, in_cmt, cont = 0, None, 0, False, False
-              for raw in txt.splitlines(keepends=True):
-                  off += len(raw)
-                  s = raw.strip()
-                  if cont:
-                      cont = raw.rstrip("\n").endswith("\\")
-                      continue
-                  if in_cmt:
-                      if "*/" in s:
-                          in_cmt = False
-                      continue
-                  if not s or s.startswith("//"):
-                      continue
-                  if s.startswith("/*"):
-                      if "*/" not in s:
-                          in_cmt = True
-                      continue
-                  if s.startswith("#"):
-                      m = re.match(r"#\s*(\w+)", s)
-                      kw = m.group(1) if m else ""
-                      if kw in ("if", "ifdef", "ifndef"):
-                          depth += 1
-                      elif kw == "endif":
-                          depth -= 1
-                      elif kw == "include" and depth == 0:
-                          last = off
-                      cont = raw.rstrip("\n").endswith("\\")
-                      continue
-                  break
-              if last is None:
-                  die(rel, "#include", "no top-level #include in the leading include block")
-              put(rel, txt[:last] + "".join(l + "\n" for l in lines) + txt[last:])
-
-
-          def header_decl(name):
-              """True if include/linux/susfs.h already declares `name`."""
-              return re.search(r"\b%s\s*\(" % re.escape(name), get("include/linux/susfs.h")) is not None
-
-
-          def core_arities(name):
-              """Parameter counts of every column-0 definition of `name` in fs/susfs.c (a function may be #if'd twice)."""
-              out = set()
-              for m in re.finditer(r"^[A-Za-z_][\w \t\*]*?\b%s\s*\(([^)]*)\)\s*\{" % re.escape(name), get("fs/susfs.c"), re.M):
-                  inner = m.group(1).strip()
-                  out.add(0 if inner in ("", "void") else inner.count(",") + 1)
-              return out
-
-
-          def call(name, args):
-              ar = core_arities(name)
-              if not ar:
-                  sys.exit("::error::fs/susfs.c: no definition of %s (SUSFS core changed)" % name)
-              if len(args) not in ar:
-                  sys.exit("::error::%s takes %s args in fs/susfs.c, the hook passes %d; edit aegis_susfs_hooks.py"
-                           % (name, sorted(ar), len(args)))
-              return "%s(%s)" % (name, ", ".join(args))
-
-
-          def extern(guard, name, proto):
-              """#ifdef-guarded prototype lines, unless susfs.h already declares the function."""
-              return [] if header_decl(name) else ["#ifdef %s" % guard, proto, "#endif"]
-
-
-          def check_in(rel, func_re, needle, label, count=1):
-              """Assert `needle` occurs at least `count` times inside the function definition matched by func_re."""
-              txt = get(rel)
-              w = def_window(txt, func_re)
-              if w is None:
-                  sys.exit("::error::%s: %s: no definition matching %r after patching" % (rel, label, func_re))
-              n = txt[w[0]:w[1]].count(needle)
-              if n < count:
-                  sys.exit("::error::%s: %s: %r found %d times inside %r (want >= %d)" % (rel, label, needle, n, func_re, count))
-
-
-          def must_keep(rel, func_re, needle, label):
-              check_in(rel, func_re, needle, label + " (original behaviour kept)")
-
-
-          SUSFS_H = "#include <linux/susfs.h>"
-          G_PATH = "CONFIG_KSU_SUSFS_SUS_PATH"
-
-          # ------------------------------------------------------------------ the one appended core helper (taken as given)
-          sc = get("fs/susfs.c")
-          hdr = get("include/linux/susfs.h")
-          for sym, where, what in (("LH_SUS_PATH_LOOP", sc, "fs/susfs.c"),
-                                   ("susfs_mutex_lock_sus_path", sc, "fs/susfs.c"),
-                                   ("susfs_is_inode_sus_path", sc, "fs/susfs.c"),
-                                   ("susfs_is_current_proc_umounted_app", get("include/linux/susfs_def.h"), "include/linux/susfs_def.h"),
-                                   ("st_susfs_sus_path_list", hdr, "include/linux/susfs.h")):
-              if sym not in where:
-                  sys.exit("::error::%s: %s missing (SUSFS core changed; fix the helper below)" % (what, sym))
-          walk = re.search(r"list_for_each_entry(?:_rcu)?\s*\(\s*(\w+)\s*,\s*&LH_SUS_PATH_LOOP\s*,\s*(\w+)\s*\)", sc)
-          if not walk:
-              sys.exit("::error::fs/susfs.c: no list_for_each_entry() over LH_SUS_PATH_LOOP")
-          var, member = walk.group(1), walk.group(2)
-          tm = re.search(r"struct\s+(\w+)\s*\*\s*%s\b" % re.escape(var), sc)
-          if not tm:
-              sys.exit("::error::fs/susfs.c: no 'struct X *%s' declaration for the loop cursor" % var)
-          etype = tm.group(1)
-          bm = re.search(r"struct %s \{(.*?)\n\};" % re.escape(etype), hdr, re.S)
-          if not bm:
-              sys.exit("::error::include/linux/susfs.h: struct %s definition not found" % etype)
-          nm = re.search(r"^\s*char\s+(\w+)\s*\[", bm.group(1), re.M)
-          if not nm:
-              sys.exit("::error::include/linux/susfs.h: struct %s has no char[] pathname member" % etype)
-          namefield = nm.group(1)
-          print("readdir helper: struct %s, member %s, pathname %s, mutex susfs_mutex_lock_sus_path" % (etype, member, namefield))
-
-          HELPER = "\n".join([
-              "",
-              "/* ---- Aegis Mk2r3: readdir() gives (ino, name) only; resolve each listed sus_path and match the dentry ---- */",
-              "#ifdef CONFIG_KSU_SUSFS_SUS_PATH",
-              "int susfs_is_sus_path_dirent(u64 ino, const char *name, int namlen)",
-              "{",
-              "\tstruct %(etype)s *node;",
-              "\tstruct path path;",
-              "\tint ret = 0;",
-              "\tif (!name || namlen <= 0)",
-              "\t\treturn 0;",
-              "\tif (!susfs_is_current_proc_umounted_app())",
-              "\t\treturn 0;",
-              "\tmutex_lock(&susfs_mutex_lock_sus_path);",
-              "\tlist_for_each_entry(node, &LH_SUS_PATH_LOOP, %(member)s) {",
-              "\t\tif (kern_path(node->%(namefield)s, 0, &path))",
-              "\t\t\tcontinue;",
-              "\t\tif (path.dentry && path.dentry->d_inode &&",
-              "\t\t    path.dentry->d_inode->i_ino == ino &&",
-              "\t\t    path.dentry->d_name.len == (u32)namlen &&",
-              "\t\t    !memcmp(path.dentry->d_name.name, name, namlen)) {",
-              "\t\t\tpath_put(&path);",
-              "\t\t\tret = 1;",
-              "\t\t\tbreak;",
-              "\t\t}",
-              "\t\tpath_put(&path);",
-              "\t}",
-              "\tmutex_unlock(&susfs_mutex_lock_sus_path);",
-              "\treturn ret;",
-              "}",
-              "#endif",
-              "",
-          ]) % {"etype": etype, "member": member, "namefield": namefield}
-          put("fs/susfs.c", sc + HELPER)
-          put("include/linux/susfs.h", hdr + "\n".join([
-              "",
-              "/* ---- Aegis Mk2r3: readdir() helper ---- */",
-              "#ifdef CONFIG_KSU_SUSFS_SUS_PATH",
-              "int susfs_is_sus_path_dirent(u64 ino, const char *name, int namlen);",
-              "#endif",
-              "",
-          ]))
-
-          # ------------------------------------------------------------------ sus_path: fs/namei.c
-          inc("fs/namei.c", SUSFS_H,
-              *extern(G_PATH, "susfs_is_inode_sus_path", "extern bool susfs_is_inode_sus_path(struct inode *inode);"))
-
-          in_def("fs/namei.c", r"^static int lookup_fast\(", "if (negative)",
-                 "\n".join([
-                     "#ifdef CONFIG_KSU_SUSFS_SUS_PATH",
-                     "\t\tif (!negative && *inode && susfs_is_inode_sus_path(*inode))",
-                     "\t\t\treturn -ENOENT;",
-                     "#endif"]), label="sus_path lookup_fast (RCU)")
-
-          once_text("fs/namei.c",
-                    "\treturn err;\n\nneed_lookup:\n\treturn 1;\n",
-                    "\n".join([
-                        "#ifdef CONFIG_KSU_SUSFS_SUS_PATH",
-                        "\tif (likely(!err) && *inode && susfs_is_inode_sus_path(*inode)) {",
-                        "\t\tpath_put_conditional(path, nd);",
-                        "\t\treturn -ENOENT;",
-                        "\t}",
-                        "#endif",
-                        "\treturn err;",
-                        "",
-                        "need_lookup:",
-                        "\treturn 1;",
-                        ""]), label="sus_path lookup_fast (ref-walk)")
-
-          _wc_old = ("\tif (flags & WALK_PUT)\n\t\tput_link(nd);\n"
-                     "\terr = should_follow_link(nd, &path, flags & WALK_GET, inode, seq);\n")
-          once_text("fs/namei.c", _wc_old,
-                    "\n".join([
-                        "#ifdef CONFIG_KSU_SUSFS_SUS_PATH",
-                        "\tif (unlikely(inode && susfs_is_inode_sus_path(inode))) {",
-                        "\t\tif (nd->flags & LOOKUP_RCU)",
-                        "\t\t\treturn -ECHILD;",
-                        "\t\terr = -ENOENT;",
-                        "\t\tgoto out_path_put;",
-                        "\t}",
-                        "#endif",
-                        ""]) + _wc_old, label="sus_path walk_component")
-
-          once_text("fs/namei.c",
-                    "\tinode = d_backing_inode(path.dentry);\nfinish_lookup:\n",
-                    "\n".join([
-                        "\tinode = d_backing_inode(path.dentry);",
-                        "#ifdef CONFIG_KSU_SUSFS_SUS_PATH",
-                        "\tif (unlikely(inode && susfs_is_inode_sus_path(inode))) {",
-                        "\t\tpath_to_nameidata(&path, nd);",
-                        "\t\treturn -ENOENT;",
-                        "\t}",
-                        "#endif",
-                        "finish_lookup:",
-                        ""]), label="sus_path do_last")
-
-          # ------------------------------------------------------------------ sus_path: fs/readdir.c
-          inc("fs/readdir.c", SUSFS_H)
-          _dirent_hook = "\n".join([
-              "#ifdef CONFIG_KSU_SUSFS_SUS_PATH",
-              "\tif (unlikely(susfs_is_sus_path_dirent(ino, name, namlen)))",
-              "\t\treturn 0;",
-              "#endif"])
-          in_def("fs/readdir.c", r"^static int filldir\(", "buf->error = verify_dirent_name(name, namlen);",
-                 _dirent_hook, label="sus_path filldir")
-          in_def("fs/readdir.c", r"^static int filldir64\(", "buf->error = verify_dirent_name(name, namlen);",
-                 _dirent_hook, label="sus_path filldir64")
-
-          # ------------------------------------------------------------------ sus_kstat: fs/stat.c
-          inc("fs/stat.c", SUSFS_H,
-              *extern("CONFIG_KSU_SUSFS_SUS_KSTAT", "susfs_sus_kstat_spoof_generic_fillattr",
-                      "extern void susfs_sus_kstat_spoof_generic_fillattr(struct inode *inode, struct kstat *stat, u32 result_mask);"))
-          in_def("fs/stat.c", r"^void generic_fillattr\(", "stat->blocks = inode->i_blocks;",
-                 "\n".join([
-                     "#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT",
-                     "\t" + call("susfs_sus_kstat_spoof_generic_fillattr", ["inode", "stat", "STATX_SUS_KSTAT"]) + ";",
-                     "#endif"]), after=True, label="sus_kstat generic_fillattr")
-
-          # ------------------------------------------------------------------ open_redirect: fs/open.c
-          # The core helper takes an inode and returns a replacement filename, so the path is resolved here.
-          inc("fs/open.c", SUSFS_H,
-              *extern("CONFIG_KSU_SUSFS_OPEN_REDIRECT", "susfs_open_redirect_spoof_do_sys_openat",
-                      "extern struct filename *susfs_open_redirect_spoof_do_sys_openat(struct inode *inode);"))
-          in_def("fs/open.c", r"^long do_sys_open\(", "fd = get_unused_fd_flags(flags);",
-                 "\n".join([
-                     "#ifdef CONFIG_KSU_SUSFS_OPEN_REDIRECT",
-                     "\t{",
-                     "\t\tstruct path ors_path;",
-                     "\t\tstruct inode *ors_inode;",
-                     "\t\tstruct filename *ors_new = NULL;",
-                     "\t\tif (!kern_path(tmp->name, 0, &ors_path)) {",
-                     "\t\t\tors_inode = d_backing_inode(ors_path.dentry);",
-                     "\t\t\tif (ors_inode)",
-                     "\t\t\t\tors_new = " + call("susfs_open_redirect_spoof_do_sys_openat", ["ors_inode"]) + ";",
-                     "\t\t\tpath_put(&ors_path);",
-                     "\t\t}",
-                     "\t\tif (ors_new && !IS_ERR(ors_new)) {",
-                     "\t\t\tputname(tmp);",
-                     "\t\t\ttmp = ors_new;",
-                     "\t\t}",
-                     "\t}",
-                     "#endif"]), label="open_redirect do_sys_open")
-
-          # ------------------------------------------------------------------ spoof_uname: kernel/sys.c
-          # Inserted before copy_to_user() so override_release()/override_architecture() (UNAME26 personality) are untouched.
-          inc("kernel/sys.c", SUSFS_H,
-              *extern("CONFIG_KSU_SUSFS_SPOOF_UNAME", "susfs_spoof_uname", "extern void susfs_spoof_uname(struct new_utsname *new);"))
-          in_def("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "if (copy_to_user(name, &tmp, sizeof(tmp)))",
-                 "\n".join([
-                     "#ifdef CONFIG_KSU_SUSFS_SPOOF_UNAME",
-                     "\t" + call("susfs_spoof_uname", ["&tmp"]) + ";",
-                     "#endif"]), label="spoof_uname newuname")
-
-          # ------------------------------------------------------------------ spoof_cmdline: fs/proc/cmdline.c
-          # The helper strscpy()s from a NULL buffer until a fake is set, so the hook is gated on the core's static key.
-          inc("fs/proc/cmdline.c", SUSFS_H, "#include <linux/jump_label.h>",
-              "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG",
-              "DECLARE_STATIC_KEY_FALSE(susfs_is_fake_cmdline_or_bootconfig_buffer_set);",
-              "extern void susfs_spoof_cmdline_or_bootconfig(struct seq_file *m);",
-              "#endif")
-          in_def("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", 'seq_printf(m, "%s\\n", saved_command_line);',
-                 "\n".join([
-                     "#ifdef CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG",
-                     "\tif (static_branch_unlikely(&susfs_is_fake_cmdline_or_bootconfig_buffer_set)) {",
-                     "\t\t" + call("susfs_spoof_cmdline_or_bootconfig", ["m"]) + ";",
-                     "\t\treturn 0;",
-                     "\t}",
-                     "#endif"]), label="spoof_cmdline cmdline_proc_show")
-
-          # ------------------------------------------------------------------ sus_map: fs/proc/task_mmu.c
-          # v2.3.0 has no mmap-time function: susfs_add_sus_map() flags the inode and the macro is the whole test.
-          # show_map_vma() is `static void` (name on its own line); show_smap() prints per-VMA statistics after it, so it
-          # must skip the whole record or /proc/<pid>/smaps would carry orphaned "Size:" blocks.
-          if "SUSFS_IS_INODE_SUS_MAP" not in get("include/linux/susfs_def.h"):
-              sys.exit("::error::include/linux/susfs_def.h: SUSFS_IS_INODE_SUS_MAP missing (sus_map cannot be wired)")
-          inc("fs/proc/task_mmu.c", SUSFS_H)
-          in_def("fs/proc/task_mmu.c", r"^show_map_vma\(", "show_vma_header_prefix(m,",
-                 "\n".join([
-                     "#ifdef CONFIG_KSU_SUSFS_SUS_MAP",
-                     "\tif (file && SUSFS_IS_INODE_SUS_MAP(file_inode(file)))",
-                     "\t\treturn;",
-                     "#endif"]), label="sus_map show_map_vma")
-          in_def("fs/proc/task_mmu.c", r"^static int show_smap\(", "smaps_walk.private = mss;",
-                 "\n".join([
-                     "#ifdef CONFIG_KSU_SUSFS_SUS_MAP",
-                     "\tif (!rollup_mode && vma->vm_file && SUSFS_IS_INODE_SUS_MAP(file_inode(vma->vm_file)))",
-                     "\t\treturn SEQ_SKIP;",
-                     "#endif"]), label="sus_map show_smap")
-
-          # ------------------------------------------------------------------ post-checks: each hook inside its definition
-          check_in("fs/namei.c", r"^static int lookup_fast\(", "susfs_is_inode_sus_path(", "sus_path lookup_fast", 2)
-          check_in("fs/namei.c", r"^static int walk_component\(", "susfs_is_inode_sus_path(", "sus_path walk_component")
-          check_in("fs/namei.c", r"^static int do_last\(", "susfs_is_inode_sus_path(", "sus_path do_last")
-          check_in("fs/readdir.c", r"^static int filldir\(", "susfs_is_sus_path_dirent(", "sus_path filldir")
-          check_in("fs/readdir.c", r"^static int filldir64\(", "susfs_is_sus_path_dirent(", "sus_path filldir64")
-          check_in("fs/stat.c", r"^void generic_fillattr\(", "susfs_sus_kstat_spoof_generic_fillattr(", "sus_kstat")
-          check_in("fs/open.c", r"^long do_sys_open\(", "susfs_open_redirect_spoof_do_sys_openat(", "open_redirect")
-          check_in("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "susfs_spoof_uname(", "spoof_uname")
-          check_in("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", "susfs_spoof_cmdline_or_bootconfig(", "spoof_cmdline")
-          check_in("fs/proc/task_mmu.c", r"^show_map_vma\(", "SUSFS_IS_INODE_SUS_MAP(", "sus_map show_map_vma")
-          check_in("fs/proc/task_mmu.c", r"^static int show_smap\(", "SUSFS_IS_INODE_SUS_MAP(", "sus_map show_smap")
-          # ------------------------------------------------------------------ post-checks: the code around each hook survived
-          must_keep("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "override_release(", "newuname")
-          must_keep("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "override_architecture(", "newuname")
-          must_keep("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "copy_to_user(name, &tmp, sizeof(tmp))", "newuname")
-          must_keep("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", "saved_command_line", "cmdline")
-          must_keep("fs/proc/task_mmu.c", r"^show_map_vma\(", "show_vma_header_prefix(m,", "show_map_vma")
-          must_keep("fs/namei.c", r"^static int walk_component\(", "should_follow_link(", "walk_component")
-          must_keep("fs/readdir.c", r"^static int filldir\(", "verify_dirent_name(", "filldir")
-          must_keep("fs/readdir.c", r"^static int filldir64\(", "verify_dirent_name(", "filldir64")
-          # a hook must never sit between two declarations (-Wdeclaration-after-statement is on in this tree)
-          for rel, func_re in (("fs/readdir.c", r"^static int filldir\("), ("fs/readdir.c", r"^static int filldir64\(")):
-              txt = get(rel)
-              a, b = def_window(txt, func_re)
-              body = txt[a:b]
-              k = body.index("susfs_is_sus_path_dirent(")
-              first_stmt = body.index("buf->error = verify_dirent_name")
-              if k > first_stmt:
-                  sys.exit("::error::%s: sus_path hook landed after the first statement of %s" % (rel, func_re))
-
-          # ------------------------------------------------------------------ write, then verify from disk
-          for rel, txt in NEW.items():
-              with open(os.path.join(root, rel), "w", encoding="utf-8", errors="surrogateescape") as f:
-                  f.write(txt)
-          for rel in NEW:
-              if rel != "fs/susfs.c" and "susfs" not in disk(rel):
-                  sys.exit("::error::%s: rewrite dropped the hook text" % rel)
-          print("hook sites installed in %d files: %s" % (len(NEW), ", ".join(sorted(NEW))))
-          PY
-          python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$PS"
-          FILES="fs/namei.c fs/readdir.c fs/stat.c fs/open.c kernel/sys.c fs/proc/cmdline.c fs/proc/task_mmu.c fs/susfs.c include/linux/susfs.h"
-          BEF="$RUNNER_TEMP/hooks-before"; rm -rf "$BEF"; mkdir -p "$BEF"
-          for f in $FILES; do mkdir -p "$BEF/$(dirname "$f")"; cp -p "$f" "$BEF/$f"; done
-          python3 -I "$PS" "$KDIR"
-          # reversible audit patch holding only this step's delta (undo with: patch -R -p1 < aegis-susfs-hooks.patch)
-          : > "$ART/aegis-susfs-hooks.patch"
-          for f in $FILES; do diff -u --label "a/$f" --label "b/$f" "$BEF/$f" "$f" >> "$ART/aegis-susfs-hooks.patch" || true; done
-          echo "audit patch: $ART/aegis-susfs-hooks.patch ($(wc -l < "$ART/aegis-susfs-hooks.patch") lines)"
 
       - name: Apply NoMount v2.3.0-720 (upstream maxsteeel/nomount + 4.4 compat patch)
         if: ${{ inputs.enable_nomount }}
@@ -1759,23 +1284,11 @@ jobs:
           grep -q '^struct work_struct susfs_extra_works' fs/susfs.c
           grep -qF 'susfs_dispatch(cmd, arg)' KernelSU-Next/kernel/supercall/supercall.c
           grep -qx 'CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=n\|# CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS is not set' out/.config
-          [ -f "$ART/aegis-susfs-hooks.patch" ] || { echo "::error::hook step produced no audit patch"; exit 1; }
           while IFS= read -r pair; do
             grep -qF -- "${pair#*:}" "${pair%%:*}" || { echo "::error::hook site missing in ${pair%%:*}: '${pair#*:}'"; exit 1; }
           done <<'SITES'
-          fs/namei.c:susfs_is_inode_sus_path(
-          fs/readdir.c:susfs_is_sus_path_dirent(
-          fs/stat.c:susfs_sus_kstat_spoof_generic_fillattr(
-          fs/open.c:susfs_open_redirect_spoof_do_sys_openat(
-          kernel/sys.c:susfs_spoof_uname(
-          fs/proc/cmdline.c:susfs_spoof_cmdline_or_bootconfig(
-          fs/proc/task_mmu.c:SUSFS_IS_INODE_SUS_MAP(
           fs/namespace.c:susfs_get_non_sus_mnt_id_from_mnt(
-          fs/susfs.c:susfs_is_sus_path_dirent(u64 ino
           SITES
-          for sym in LH_SUS_PATH_LOOP susfs_mutex_lock_sus_path; do
-            grep -q "$sym" fs/susfs.c || { echo "::error::fs/susfs.c lost $sym"; exit 1; }
-          done
           echo "SUSFS validation OK"
 
       - name: Verify toolchain resolution (compiler, linker, GNU cross tools)
@@ -1915,7 +1428,7 @@ jobs:
               echo "bbg/rekernel: source=faryx@$FARYX_SHA"
             fi
             if [ "$ENABLE_SUSFS" = "true" ]; then
-              echo "susfs: $(grep -E '^#define SUSFS_VERSION' include/linux/susfs.h)  source=faryx@$FARYX_SHA  ksun_glue=$KSUN_GLUE_PATCH_SEL sha256=$KSUN_GLUE_SHA256_SEL"
+              echo "susfs: $(grep -E '^#define SUSFS_VERSION' include/linux/susfs.h)  source=faryx@$FARYX_SHA  ksun_glue=$KSUN_GLUE_PATCH sha256=$KSUN_GLUE_SHA256"
               echo "susfs options: KSU_SUSFS $SUSFS_OPTS"
             fi
             if [ "$ENABLE_NOMOUNT" = "true" ]; then
@@ -1939,11 +1452,18 @@ jobs:
           cat > "$GATE" <<'PY'
           #!/usr/bin/env python3
           """Aegis hook-coverage gate.
-          For every SUSFS feature row: patch_applied (call-site text present in the patched source), hook_site_found (the call
-          sits inside the intended function DEFINITION, never a forward declaration, at least `min` times), compiled (the object
-          exists) and linked (the symbol is defined in System.map).  Every row of an enabled feature must satisfy all four; the
-          gate fails otherwise.  Writes hook-coverage.json, hook-coverage.md and the step summary.
-          Evidence level: source text + compile + link.  Nothing here proves a hook fires on a device.
+          Checks the two SUSFS mechanisms that faryx's own a9b98d40 integration actually wires into kernel call sites:
+          sus_mount (fs/namespace.c) and try_umount (KernelSU-Next's own glue). Six other options -- sus_path, sus_kstat,
+          open_redirect, spoof_uname, spoof_cmdline, sus_map -- are accepted into Kconfig and their core helpers exist in
+          fs/susfs.c, but faryx never wires a kernel call site for them either, and this workflow no longer invents one:
+          an earlier build hand-rolled call sites for all six (including in fs/namei.c's lookup_fast/walk_component/
+          do_last, which run on every VFS path lookup from the earliest moment of boot) and is suspected to have caused a
+          bootloop. Those hooks have been removed entirely; see the version history.
+          For each remaining row: patch_applied (call-site text present in the patched source), hook_site_found (the call
+          sits inside the intended function DEFINITION, never a forward declaration, at least `min` times), compiled (the
+          object exists) and linked (the symbol is defined in System.map). Every row must satisfy all four; the gate fails
+          otherwise. Writes hook-coverage.json, hook-coverage.md and the step summary.
+          Evidence level: source text + compile + link. Nothing here proves a hook fires on a device.
           Usage: aegis_hook_coverage.py <kernel-tree> <artifacts-dir>
           """
           import glob, json, os, re, sys
@@ -1958,17 +1478,6 @@ jobs:
 
           # feature, source, definition regex (None = text check only), needle, min count, symbol, object glob
           FEATURES = [
-              ("sus_path",      "fs/namei.c",         r"^static int lookup_fast\(",       "susfs_is_inode_sus_path(", 2, "susfs_is_inode_sus_path", "out/fs/namei.o"),
-              ("sus_path",      "fs/namei.c",         r"^static int walk_component\(",    "susfs_is_inode_sus_path(", 1, "susfs_is_inode_sus_path", "out/fs/namei.o"),
-              ("sus_path",      "fs/namei.c",         r"^static int do_last\(",           "susfs_is_inode_sus_path(", 1, "susfs_is_inode_sus_path", "out/fs/namei.o"),
-              ("sus_path",      "fs/readdir.c",       r"^static int filldir\(",           "susfs_is_sus_path_dirent(", 1, "susfs_is_sus_path_dirent", "out/fs/readdir.o"),
-              ("sus_path",      "fs/readdir.c",       r"^static int filldir64\(",         "susfs_is_sus_path_dirent(", 1, "susfs_is_sus_path_dirent", "out/fs/readdir.o"),
-              ("sus_kstat",     "fs/stat.c",          r"^void generic_fillattr\(",        "susfs_sus_kstat_spoof_generic_fillattr(", 1, "susfs_sus_kstat_spoof_generic_fillattr", "out/fs/stat.o"),
-              ("open_redirect", "fs/open.c",          r"^long do_sys_open\(",             "susfs_open_redirect_spoof_do_sys_openat(", 1, "susfs_open_redirect_spoof_do_sys_openat", "out/fs/open.o"),
-              ("spoof_uname",   "kernel/sys.c",       r"^SYSCALL_DEFINE1\(newuname,",     "susfs_spoof_uname(", 1, "susfs_spoof_uname", "out/kernel/sys.o"),
-              ("spoof_cmdline", "fs/proc/cmdline.c",  r"^static int cmdline_proc_show\(", "susfs_spoof_cmdline_or_bootconfig(", 1, "susfs_spoof_cmdline_or_bootconfig", "out/fs/proc/cmdline.o"),
-              ("sus_map",       "fs/proc/task_mmu.c", r"^show_map_vma\(",                 "SUSFS_IS_INODE_SUS_MAP(", 1, "susfs_add_sus_map", "out/fs/proc/task_mmu.o"),
-              ("sus_map",       "fs/proc/task_mmu.c", r"^static int show_smap\(",         "SUSFS_IS_INODE_SUS_MAP(", 1, "susfs_add_sus_map", "out/fs/proc/task_mmu.o"),
               ("sus_mount",     "fs/namespace.c",     None,                               "susfs_get_non_sus_mnt_id_from_mnt(", 1, "susfs_set_hide_sus_mnts_for_non_su_procs", "out/fs/namespace.o"),
               ("try_umount",    "KernelSU-Next/kernel/hook/setuid_hook.c", None,          "susfs_try_umount(", 1, "susfs_try_umount", "out/**/setuid_hook.o"),
           ]
@@ -2141,7 +1650,7 @@ jobs:
             echo "- defconfig: \`$DEFCONFIG\`  dtb: \`$DTB_NAME\`"
             echo "- SUSFS: \`$ENABLE_SUSFS\`  NoMount: \`$ENABLE_NOMOUNT\` (\`$NOMOUNT_TAG\`)  Baseband-guard: \`$ENABLE_BBG\`  Re:Kernel: \`$ENABLE_REKERNEL\`"
             if [ "$ENABLE_SUSFS" = "true" ]; then
-              echo "- SUSFS caveat: all nine options are enabled and each has a kernel call site (sus_path: fs/namei.c lookup_fast/walk_component/do_last + fs/readdir.c filldir/filldir64; sus_kstat: fs/stat.c; open_redirect: fs/open.c; spoof_uname: kernel/sys.c; spoof_cmdline: fs/proc/cmdline.c; sus_map: fs/proc/task_mmu.c show_map_vma/show_smap; sus_mount: fs/namespace.c; try_umount: KernelSU-Next). The gate fails unless hook-coverage.md says ok for every row. Compile/link level only: nothing here proves a hook fires. Not booted; device validation needs a matching SUSFS v2.3.0 userspace component."
+              echo "- SUSFS caveat: only sus_mount (fs/namespace.c) and try_umount (KernelSU-Next) have a real kernel call site -- both sourced from faryx's own integration commit, both gated below. sus_path, sus_kstat, open_redirect, spoof_uname, spoof_cmdline and sus_map are accepted into the config (their Kconfig symbols and the core helper functions in fs/susfs.c are present) but have NO kernel call site in this kernel, matching faryx's own shipped integration exactly -- faryx never wires these six either. An earlier build of this workflow hand-rolled call sites for all six (including in fs/namei.c lookup_fast/walk_component/do_last, which runs on every VFS path lookup from the earliest moment of boot) and is suspected to have caused a bootloop; those hooks have been removed entirely. Compile/link level only for what remains: nothing here proves a hook fires. Not booted; device validation needs a matching SUSFS v2.3.0 userspace component that only relies on sus_mount/try_umount."
             fi
             if [ "$ENABLE_NOMOUNT" = "true" ]; then
               echo "- NoMount caveat: upstream maxsteeel/nomount \`$NOMOUNT_TAG\` (\`${NOMOUNT_SHA:0:8}\`, driver protocol v$NOMOUNT_PROTO) with a CI-applied 4.4 compat patch; compile/link-checked only, not run on a device. Install the NoMount v2.3.0 metamodule together with this kernel (upstream: driver and metamodule must be updated together)."
