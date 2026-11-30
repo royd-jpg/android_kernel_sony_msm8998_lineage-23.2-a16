@@ -84,7 +84,9 @@ name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, Lineag
 #   resets filter_count, re-asserts the disable on every manager exec, and guards track_throne() on
 #   ksu_cred; new "Verify seccomp bypass" step; KSU_VERSION_OVERRIDE pinned to 33317; new
 #   ksu_manager_package input feeding KSU_MANAGER_PACKAGE; AEGIS_PROJECT bumped to MK2R3.
-#   Inline heredocs replaced by patches/*.py so the file is valid YAML.
+#   Inline heredocs replaced by patches/*.py so the file is valid YAML; anchors are regexes with [ \t]*
+#   so they survive the mixed tab/space style; no sha256 pin on the patcher (the four post-patch greps
+#   and the Verify step cover it).
 #   Patch-apply evidence only, not booted.
 # v.20261122-mk2r2 — SUSFS v2.3.0 subset + glue, NoMount 4.4 compat, BBG, Re:Kernel, hook gate.
 
@@ -237,7 +239,6 @@ jobs:
         9b08e88862000d5c50fb2e43a5b75123cf472e54
 
       KSUN_SECCOMP_PY: patches/ksun_seccomp_44.py
-      KSUN_SECCOMP_PY_SHA256: ''
       SUSFS_HOOKS_PY: patches/aegis_susfs_hooks.py
       NOMOUNT_COMPAT_PY: patches/nomount_44_compat.py
       GATE_PY: patches/aegis_gate.py
@@ -412,13 +413,7 @@ jobs:
           cd "$KDIR"
           mkdir -p "$ART"
           P="$KSUN_SECCOMP_PY"
-          [ -f "$P" ] || { echo "::error::$P missing (commit it byte-exact)"; exit 1; }
-          if [ -n "$KSUN_SECCOMP_PY_SHA256" ]; then
-            got="$(sha256sum "$P" | cut -d' ' -f1)"
-            [ "$got" = "$KSUN_SECCOMP_PY_SHA256" ] || { echo "::error::$P sha256 $got != pinned $KSUN_SECCOMP_PY_SHA256"; exit 1; }
-          else
-            echo "::warning::$P is unpinned; set KSUN_SECCOMP_PY_SHA256 once reviewed"
-          fi
+          [ -f "$P" ] || { echo "::error::$P missing"; exit 1; }
           python3 -m py_compile "$P"
 
           K="KernelSU-Next/kernel"
@@ -429,19 +424,19 @@ jobs:
 
           grep -q '#undef KSU_OPTIONAL_SECCOMP_FILTER_RELEASE' "$K/policy/app_profile.c" \
             || { echo "::error::legacy pin not applied"; exit 1; }
-          grep -q 'atomic_set(&current->seccomp.filter_count, 0)' "$K/policy/app_profile.c" \
+          grep -qE '^[[:space:]]*atomic_set\(&current->seccomp\.filter_count, 0\);' "$K/policy/app_profile.c" \
             || { echo "::error::filter_count reset not applied"; exit 1; }
-          grep -q 'is_manager()' "$K/runtime/ksud_integration.c" \
+          grep -qE '^[[:space:]]*if \(unlikely\(current->seccomp\.mode != 0\) && is_manager\(\)\)' "$K/runtime/ksud_integration.c" \
             || { echo "::error::manager re-assert not applied"; exit 1; }
           awk '/^int ksu_handle_execveat_ksud/,/^#ifndef KSU_KPROBES_HOOK/' "$K/runtime/ksud_integration.c" \
             | grep -q 'disable_seccomp();' || { echo "::error::re-assert outside the function head"; exit 1; }
           awk '/^void track_throne/,/mutex_lock\(&throne_tracker_mutex\)/' "$K/manager/throne_tracker.c" \
             | grep -q 'if (unlikely(!ksu_cred))' || { echo "::error::cred guard missing or placed after the mutex"; exit 1; }
 
+          git -C KernelSU-Next diff > "$ART/ksun-seccomp-44.patch"
           {
             echo "## ksun seccomp 4.4 patch"
             echo "KSUN: $(git -C KernelSU-Next rev-parse HEAD)"
-            echo "script sha256: $(sha256sum "$P" | cut -d' ' -f1)"
             for f in policy/app_profile.c runtime/ksud_integration.c manager/throne_tracker.c; do
               echo "### $f"
               grep -n 'KSU_OPTIONAL_SECCOMP_FILTER_RELEASE\|filter_count\|is_manager()\|disable_seccomp\|ksu_cred))' "$K/$f" || true
@@ -879,6 +874,9 @@ jobs:
             echo "- boot.img: not built (AnyKernel3 repacks the device's own boot image)"
             if [ -f "$ART/aegis-susfs-hooks.patch" ]; then
               echo "- SUSFS hook audit patch: \`aegis-susfs-hooks.patch\` in the build artifacts (reverse with \`patch -R -p1\`)"
+            fi
+            if [ -f "$ART/ksun-seccomp-44.patch" ]; then
+              echo "- seccomp audit patch: \`ksun-seccomp-44.patch\` in the build artifacts (reverse with \`patch -R -p1\`)"
             fi
             if [ -f "$ART/seccomp-verify.txt" ]; then
               echo "- seccomp verification: \`seccomp-verify.txt\` in the build artifacts"
