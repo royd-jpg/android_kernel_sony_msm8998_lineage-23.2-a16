@@ -67,9 +67,14 @@ def check_in(rel, func_re, needle, label=""):
 SUSFS_H = "#include <linux/susfs.h>"
 
 sc = get("fs/susfs.c")
-for sym in ("sus_path_list", "sus_map_list", "susfs_spin_lock"):
-    if sym not in sc:
-        sys.exit("::error::fs/susfs.c: %s missing (SUSFS core changed; fix the helpers below)" % sym)
+_missing = [s for s in ("sus_path_list", "sus_map_list", "susfs_spin_lock") if s not in sc]
+if _missing:
+    print("::error::fs/susfs.c lacks: %s (SUSFS core differs from what the helpers assume)" % ", ".join(_missing), file=sys.stderr)
+    print("---- list heads / locks / sus_* structs actually defined in fs/susfs.c ----", file=sys.stderr)
+    for _ln in sc.split("\n"):
+        if re.search(r"LIST_HEAD|struct list_head|spinlock_t|DEFINE_SPINLOCK|^struct sus_|_list\b|\bsus_map|\bsus_path", _ln):
+            print("  " + _ln.rstrip(), file=sys.stderr)
+    sys.exit(1)
 
 if "->path->dentry" in sc:
     P, RET = "node->path->dentry", "node->path"
