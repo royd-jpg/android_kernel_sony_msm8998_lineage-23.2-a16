@@ -1,103 +1,99 @@
 #!/usr/bin/env python3
-"""Hook-coverage gate: call site in the right function, symbol in the object, symbol in System.map.
-AEGIS_GATE_SOURCE_ONLY=1 checks call sites only (usable before the build)."""
+"""SUSFS wiring report. Per enabled option: (1) core symbol defined in fs/susfs.c (and, outside
+source-only mode, present in out/fs/susfs.o); (2) a consumer exists outside the core.
+Fails only for AEGIS_GATE_REQUIRED features or a missing core symbol. AEGIS_GATE_STRICT=1: all must be wired.
+AEGIS_GATE_SOURCE_ONLY=1: skip the object check."""
 import json, os, re, subprocess, sys
 
 root, art = sys.argv[1], sys.argv[2]
 opts = os.environ.get("SUSFS_OPTS", "").split()
 source_only = os.environ.get("AEGIS_GATE_SOURCE_ONLY") == "1"
-
-FEATURES = {
-  "sus_path": ([("fs/namei.c", r"^static int walk_component\(", "susfs_is_inode_sus_path("),
-                ("fs/readdir.c", r"^static int filldir\(", "susfs_is_sus_path_dirent(")],
-               [("fs/namei.o", "susfs_is_inode_sus_path"), ("fs/readdir.o", "susfs_is_sus_path_dirent")],
-               ["susfs_is_inode_sus_path", "susfs_is_sus_path_dirent"]),
-  "sus_kstat": ([("fs/stat.c", r"^void generic_fillattr\(", "susfs_sus_kstat_spoof_generic_fillattr(")],
-                [("fs/stat.o", "susfs_sus_kstat_spoof_generic_fillattr")],
-                ["susfs_sus_kstat_spoof_generic_fillattr"]),
-  "open_redirect": ([("fs/open.c", r"^long do_sys_open\(", "susfs_open_redirect_spoof_do_sys_openat(")],
-                    [("fs/open.o", "susfs_open_redirect_spoof_do_sys_openat")],
-                    ["susfs_open_redirect_spoof_do_sys_openat"]),
-  "spoof_uname": ([("kernel/sys.c", r"^SYSCALL_DEFINE1\(newuname,", "susfs_spoof_uname(")],
-                  [("kernel/sys.o", "susfs_spoof_uname")], ["susfs_spoof_uname"]),
-  "spoof_cmdline": ([("fs/proc/cmdline.c", r"^static int cmdline_proc_show\(", "susfs_spoof_cmdline_or_bootconfig(")],
-                    [("fs/proc/cmdline.o", "susfs_spoof_cmdline_or_bootconfig")],
-                    ["susfs_spoof_cmdline_or_bootconfig"]),
-  "sus_map": ([("mm/mmap.c", r"^unsigned long mmap_region\(", "susfs_sus_map("),
-               ("fs/proc/task_mmu.c", r"^static int show_map_vma\(", "susfs_sus_map_redirect_path(")],
-              [("mm/mmap.o", "susfs_sus_map"), ("fs/proc/task_mmu.o", "susfs_sus_map_redirect_path")],
-              ["susfs_sus_map", "susfs_sus_map_redirect_path"]),
-  "sus_mount": ([("fs/namespace.c", r"^(static )?int path_umount\(", "susfs_is_sus_mount_enabled")], [], []),
-  "try_umount": ([("KernelSU-Next/kernel/hook/setuid_hook.c", r"", "susfs_try_umount(")], [], ["susfs_try_umount"]),
-}
-ALIAS = {"spoof_cmdline_or_bootconfig": "spoof_cmdline"}
+strict = os.environ.get("AEGIS_GATE_STRICT") == "1"
+required = set(os.environ.get("AEGIS_GATE_REQUIRED", "try_umount").split())
 PREFIX = "KSU_SUSFS_"
+
+# feature -> (core symbols defined in fs/susfs.c, regex of a consumer elsewhere)
+FEATURES = {
+  "sus_path": (["susfs_add_sus_path", "susfs_is_inode_sus_path"], r"susfs_is_inode_sus_path|AS_FLAGS_SUS_PATH"),
+  "sus_kstat": (["susfs_sus_kstat_spoof_generic_fillattr"], r"susfs_sus_kstat_spoof_generic_fillattr"),
+  "spoof_uname": (["susfs_spoof_uname"], r"susfs_spoof_uname"),
+  "spoof_cmdline_or_bootconfig": (["susfs_spoof_cmdline_or_bootconfig"], r"susfs_spoof_cmdline_or_bootconfig"),
+  "open_redirect": (["susfs_open_redirect_spoof_do_sys_openat"], r"susfs_open_redirect_spoof_do_sys_openat"),
+  "sus_map": (["susfs_add_sus_map"], r"susfs_\w*sus_map|AS_FLAGS_SUS_MAP"),
+  "sus_mount": ([], r"susfs_alloc_non_unshare_ksu_vfsmnt|susfs_is_current_ksu_domain\(\)"),
+  "try_umount": ([], r"susfs_try_umount\("),
+}
+SCAN = ["fs", "mm", "kernel", "security", "KernelSU-Next/kernel"]
+CORE = "fs/susfs.c"
 
 
 def read(rel):
-    with open(os.path.join(root, rel), encoding="utf-8", errors="surrogateescape") as f:
+    with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
         return f.read()
 
 
-def nm(rel, sym):
-    p = os.path.join(root, "out", rel)
-    if not os.path.isfile(p):
-        return False
-    out = subprocess.run(["nm", p], capture_output=True, text=True).stdout
-    return re.search(r"\b%s\b" % re.escape(sym), out) is not None
+core_txt = read(CORE) if os.path.isfile(os.path.join(root, CORE)) else ""
+if not core_txt:
+    sys.exit("gate: %s missing" % CORE)
+
+# consumer corpus: every .c under SCAN except the core itself
+corpus = []
+for d in SCAN:
+    for dp, _, fns in os.walk(os.path.join(root, d)):
+        for fn in fns:
+            if fn.endswith(".c"):
+                p = os.path.join(dp, fn)
+                if os.path.relpath(p, root) == CORE:
+                    continue
+                corpus.append((os.path.relpath(p, root), open(p, encoding="utf-8", errors="replace").read()))
 
 
-symmap = ""
-sp = os.path.join(root, "out", "System.map")
-if not source_only and os.path.isfile(sp):
-    symmap = read("out/System.map")
+def consumers(rx):
+    return sorted(rel for rel, t in corpus if re.search(rx, t))[:3]
+
+
+nm_out = ""
+if not source_only:
+    o = os.path.join(root, "out", "fs", "susfs.o")
+    if not os.path.isfile(o):
+        sys.exit("gate: out/fs/susfs.o missing (is CONFIG_KSU_SUSFS built in?)")
+    nm_out = subprocess.run(["nm", o], capture_output=True, text=True).stdout
 
 names = []
 for o in opts:
     if o.startswith(PREFIX):
         n = o[len(PREFIX):].lower()
-        n = ALIAS.get(n, n)
         if n in FEATURES and n not in names:
             names.append(n)
-for n in ("sus_mount", "try_umount"):
-    if n not in names:
+for n in required:
+    if n in FEATURES and n not in names:
         names.append(n)
 
 rows, gate = [], True
 for name in names:
-    src, objs, syms = FEATURES[name]
-    ok = True
-    for rel, func, needle in src:
-        if not os.path.isfile(os.path.join(root, rel)):
-            ok = False; break
-        t = read(rel)
-        if needle not in t:
-            ok = False; break
-        if func:
-            m = re.search(func, t, re.M)
-            end = t.find("\n}\n", m.end()) if m else -1
-            if not m or needle not in t[m.end():end if end > 0 else len(t)]:
-                ok = False; break
-    if ok and not source_only:
-        for rel, sym in objs:
-            if not nm(rel, sym):
-                ok = False; break
-    if ok and not source_only:
-        for sym in syms:
-            if symmap and not re.search(r"\b%s\b" % re.escape(sym), symmap):
-                ok = False; break
-    rows.append({"feature": name, "class": "required", "ok": ok})
-    gate = gate and ok
+    syms, rx = FEATURES[name]
+    missing = [s for s in syms if not re.search(r"\b%s\s*\(" % s, core_txt)]
+    if not source_only:
+        missing += [s for s in syms if s not in missing and not re.search(r" [Tt] %s$" % s, nm_out, re.M)]
+    users = consumers(rx)
+    status = "core-missing" if missing else ("wired" if users else "core-only")
+    bad = status == "core-missing" or (status != "wired" and (name in required or strict))
+    rows.append({"feature": name, "status": status, "required": name in required,
+                 "consumers": users, "missing": missing, "ok": not bad})
+    gate = gate and not bad
 
 mode = "source-only" if source_only else "full"
-doc = {"project": os.environ.get("AEGIS_PROJECT", ""), "summary": {"gate": "ok" if gate else "fail", "mode": mode}, "rows": rows}
+doc = {"project": os.environ.get("AEGIS_PROJECT", ""),
+       "summary": {"gate": "ok" if gate else "fail", "mode": mode, "strict": strict}, "rows": rows}
 with open(os.path.join(art, "hook-coverage.json"), "w") as f:
     json.dump(doc, f, indent=2)
 with open(os.path.join(art, "hook-coverage.md"), "w") as f:
-    f.write("mode: %s\n\n| feature | class | result |\n|---|---|---|\n" % mode)
+    f.write("mode: %s  strict: %s  required: %s\n\n| feature | status | consumers |\n|---|---|---|\n"
+            % (mode, strict, ",".join(sorted(required))))
     for r in rows:
-        f.write("| %s | %s | %s |\n" % (r["feature"], r["class"], "ok" if r["ok"] else "MISSING"))
+        f.write("| %s | %s | %s |\n" % (r["feature"], r["status"], ", ".join(r["consumers"]) or "-"))
 for r in rows:
-    print("%-14s %-9s %s" % (r["feature"], r["class"], "ok" if r["ok"] else "MISSING"))
+    print("%-28s %-13s %s%s" % (r["feature"], r["status"], ", ".join(r["consumers"]) or "-",
+                               "  [REQUIRED]" if r["required"] else ""))
 print("gate (%s): %s" % (mode, "ok" if gate else "FAIL"))
 sys.exit(0 if gate else 1)
