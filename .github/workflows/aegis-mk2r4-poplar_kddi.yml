@@ -138,7 +138,7 @@ on:
       custom_build_date:
         description: "Custom build timestamp, date(1) style e.g. 'Wed Oct 28 12:00:00 UTC 2026' — only if build_date=Other"
         required: false
-        default: 'Thu Dec 3 20:56:26 CST 2026'
+        default: 'Mon Nov 16 10:36:49 PST 2026'
         type: string
       ak3_ref:
         description: "AnyKernel3 upstream branch or tag (osm0sis/AnyKernel3). Resolved commit is logged. Default master is mutable."
@@ -867,7 +867,9 @@ jobs:
           echo "kernel.release: $KREL"
           case "$KREL" in *"$BRAND") ;; *) echo "::error::kernel.release '$KREL' does not end with brand '$BRAND'"; exit 1 ;; esac
           case "$KREL" in *JustinLin099*) echo "::error::JustinLin099 still present in kernel.release"; exit 1 ;; esac
-          strings -n 8 out/vmlinux 2>/dev/null | grep -m1 'Linux version' > "$ART/linux_version.txt" || true
+          # vmlinux holds two 'Linux version' strings: the /proc/version format ("Linux version %s (%s) ...") comes first, the expanded
+          # linux_banner ("Linux version 4.19.325-... (user@host) (clang ...) #1 SMP ...") second. Match the expanded one (digit after the space).
+          strings -n 8 out/vmlinux 2>/dev/null | grep -m1 -E '^Linux version [0-9]+\.[0-9]+' > "$ART/linux_version.txt" || true
           [ -s "$ART/linux_version.txt" ] || { echo "::error::no 'Linux version' string found in vmlinux"; exit 1; }
           cat "$ART/linux_version.txt"
           grep -qF -- "$KREL" "$ART/linux_version.txt" || { echo "::error::vmlinux version string lacks '$KREL'"; exit 1; }
