@@ -24,6 +24,10 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), h0353914-
 # written against. Hunk policy is explicit: --fuzz=0 everywhere, one --fuzz=2 retry recorded as an adaptation, and a hard
 # failure with the .rej dumped if neither lands. SUSFS is never silently dropped.
 #
+# INPUT BUDGET: 23 workflow_dispatch inputs, deliberately under the 25 ceiling. Anything that is a build-time constant
+# (SUSFS_REPO/SUSFS_REF/SUSFS_SHA/CLANG22_URL/ENABLE_SUSFS_SUS_SU and all feature pins) lives in `env` and is bumped by
+# editing the file, not by a run-time form field. Add a new input only by converting an existing one first.
+#
 # EVIDENCE STANDARD: compile level (per-object, clang 18 on a scratch copy) plus the compile/link/config gates below.
 #   Nothing here is boot-, flash- or root-tested.
 # ─────────────────────────────────────────────────────────────────────────────
@@ -52,30 +56,10 @@ on:
         default: true
         type: boolean
       enable_susfs:
-        description: 'SUSFS (susfs4ksu core + KernelSU-Next glue + sus_mount). Requires enable_ksun.'
+        description: 'SUSFS (susfs4ksu core + KernelSU-Next glue + sus_mount). Requires enable_ksun. Source pin is the SUSFS_* env block.'
         required: true
         default: true
         type: boolean
-      enable_susfs_sus_su:
-        description: 'SUSFS sus_su (needs CONFIG_SECCOMP=y and the seccomp hunks; off = smaller blast radius)'
-        required: true
-        default: false
-        type: boolean
-      susfs_repo:
-        description: 'SUSFS source repository (must carry a kernel-4.19 compatible branch and kernel_patches/KernelSU-Next)'
-        required: true
-        default: 'https://github.com/faryx/susfs4ksu.git'
-        type: string
-      susfs_ref:
-        description: 'SUSFS branch or tag to resolve (heads then tags). Resolved commit is logged.'
-        required: true
-        default: 'kernel-4.19'
-        type: string
-      susfs_sha:
-        description: 'SUSFS commit pin (40 lowercase hex). Empty = use the tip of susfs_ref and warn (UNVERIFIED).'
-        required: false
-        default: ''
-        type: string
       enable_nomount:
         description: 'NoMount v2.3.0-720'
         required: true
@@ -126,7 +110,7 @@ on:
           - thin
           - none
       toolchain:
-        description: 'Toolchain'
+        description: 'Toolchain (aosp = clang r547379, aosp19 = clang r536225, clang-22.0.2-r596125 = clang 22.0.2 r596125; revisions are pinned in env)'
         required: true
         default: 'aosp19'
         type: choice
@@ -137,18 +121,8 @@ on:
           - neutron19
           - weebx
           - zyc_stable
-      clang_rev:
-        description: 'Clang revision for toolchain=aosp (rNNNNNN); empty = CLANG20_REV'
-        required: false
-        default: ''
-        type: string
-      clang22_url:
-        description: 'Override the clang r596125 archive URL (empty = derived from CLANG_ARCHIVE). Use if the derived URL cannot be resolved.'
-        required: false
-        default: ''
-        type: string
       clang22_sha256:
-        description: 'Optional SHA256 of the clang r596125 archive; validated when supplied'
+        description: 'Optional SHA256 of the clang r596125 archive; validated when supplied (URL comes from CLANG22_URL or the derived default)'
         required: false
         default: ''
         type: string
@@ -178,15 +152,7 @@ on:
         default: '1'
         type: string
       build_date:
-        description: 'Build timestamp'
-        required: true
-        default: 'Other'
-        type: choice
-        options:
-          - "Now"
-          - "Other"
-      custom_build_date:
-        description: "Custom build timestamp, date(1) style e.g. 'Wed Oct 28 12:00:00 UTC 2026' — only if build_date=Other"
+        description: "Build timestamp, date(1) style e.g. 'Wed Oct 28 12:00:00 UTC 2026', or 'Now'. Empty = fixed default (reproducible)."
         required: false
         default: 'Mon Nov 16 10:36:49 PST 2026'
         type: string
@@ -219,7 +185,9 @@ jobs:
       BRANCH: ${{ inputs.branch }}
       ENABLE_KSUN: ${{ inputs.enable_ksun }}
       ENABLE_SUSFS: ${{ inputs.enable_susfs }}
-      ENABLE_SUSFS_SUS_SU: ${{ inputs.enable_susfs_sus_su }}
+      # SUSFS sus_su is off by default (smaller blast radius: it drags the seccomp hunks in). Flip here to enable;
+      # Configure then requires CONFIG_SECCOMP=y and asserts the symbol survives.
+      ENABLE_SUSFS_SUS_SU: 'false'
       ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
       ENABLE_BBG: ${{ inputs.enable_bbg }}
       ENABLE_REKERNEL: ${{ inputs.enable_rekernel }}
@@ -233,11 +201,12 @@ jobs:
       # KernelSU-Next `legacy` tip = the gitlink on lineage-24.0_ksu @ 4eaa6d137643 (git describe: v3.4.0-legacy-33-ge5f5ec99)
       KSUN_GITLINK_EXPECT: e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
       IN_KERNEL_SHA: ${{ inputs.kernel_sha }}
-      # SUSFS: 4.19 branch of susfs4ksu. The SUSFS_VERSION string, the actual Kconfig symbol list and the resolved
-      # commit are all printed and archived; nothing about the revision is assumed.
-      IN_SUSFS_REPO: ${{ inputs.susfs_repo }}
-      IN_SUSFS_REF: ${{ inputs.susfs_ref }}
-      IN_SUSFS_SHA: ${{ inputs.susfs_sha }}
+      # SUSFS: 4.19 branch of susfs4ksu. SUSFS_SHA is the pin — empty means "follow the SUSFS_REF tip and warn";
+      # the resolved commit, the SUSFS_VERSION string and the actual Kconfig symbol list are printed and archived.
+      # Set SUSFS_SHA to the resolved value and bump SUSFS_REF by editing this block.
+      SUSFS_REPO: https://github.com/faryx/susfs4ksu.git
+      SUSFS_REF: kernel-4.19
+      SUSFS_SHA: ''
       # NoMount: upstream kernel/src builds on 4.19.325 without any compat patch (verified at compile level)
       NOMOUNT_REPO: https://github.com/maxsteeel/nomount.git
       NOMOUNT_TAG: v2.3.0-720
@@ -250,8 +219,6 @@ jobs:
       FARYX_REPO: https://github.com/faryx/android_kernel_sony_msm8998.git
       FARYX_SHA: a9b98d40658ebcf97522a517b806b71b3415a150
       IN_TOOLCHAIN: ${{ inputs.toolchain }}
-      CLANG_REV_INPUT: ${{ inputs.clang_rev }}
-      IN_CLANG22_URL: ${{ inputs.clang22_url }}
       IN_CLANG22_SHA256: ${{ inputs.clang22_sha256 }}
       IN_BRAND: ${{ inputs.brand }}
       IN_CUSTOM_BRAND: ${{ inputs.custom_brand }}
@@ -260,12 +227,13 @@ jobs:
       IN_AK3_REF: ${{ inputs.ak3_ref }}
       IN_BUILD_VERSION: ${{ inputs.build_version }}
       IN_BUILD_DATE: ${{ inputs.build_date }}
-      IN_CUSTOM_BUILD_DATE: ${{ inputs.custom_build_date }}
       BUILD_DATE_DEFAULT: Thu Jan 1 00:00:00 UTC 2026
       CLANG20_REV: r547379
       CLANG19_REV: r536225
       CLANG22_REV: r596125
       CLANG22_VERSION: 22.0.2
+      # Empty = derive from CLANG_ARCHIVE. Set here if the derived URL stops resolving.
+      CLANG22_URL: ''
       CLANG_REPO: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
       CLANG_ARCHIVE: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main
       CLANG_REF: refs/heads/main
@@ -280,9 +248,6 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$IN_TOOLCHAIN" =~ ^(aosp|aosp19|clang-22\.0\.2-r596125|neutron19|weebx|zyc_stable)$ ]] || { echo "::error::bad toolchain '$IN_TOOLCHAIN'"; exit 1; }
-          if [ "$IN_TOOLCHAIN" = "aosp" ] && [ -n "$CLANG_REV_INPUT" ]; then
-            [[ "$CLANG_REV_INPUT" =~ ^r[0-9]+[a-z]?$ ]] || { echo "::error::clang_rev must look like r547379 (got '$CLANG_REV_INPUT')"; exit 1; }
-          fi
           [[ "$IN_BUILD_USER" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad build_user '$IN_BUILD_USER'"; exit 1; }
           [[ "$IN_BUILD_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad build_host '$IN_BUILD_HOST'"; exit 1; }
           [[ "$IN_BUILD_VERSION" =~ ^[0-9]+$ ]] || { echo "::error::build_version must be digits"; exit 1; }
@@ -291,9 +256,6 @@ jobs:
           [[ "$IN_CONFIG_FRAGMENTS" =~ ^[A-Za-z0-9._/\ -]+$ ]] || { echo "::error::bad config_fragments"; exit 1; }
           [[ "$LTO_MODE" =~ ^(tree|thin|none)$ ]] || { echo "::error::bad lto_mode '$LTO_MODE'"; exit 1; }
           [[ "$DTB_NAME" =~ ^[A-Za-z0-9._-]+\.dtb$ ]] || { echo "::error::bad dtb_name '$DTB_NAME'"; exit 1; }
-          if [ "$IN_TOOLCHAIN" != "aosp" ] && [ -n "$CLANG_REV_INPUT" ]; then
-            echo "::notice::clang_rev ignored (toolchain=$IN_TOOLCHAIN)"
-          fi
           if [ -n "$IN_KERNEL_SHA" ]; then
             [[ "$IN_KERNEL_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::kernel_sha must be 40 lowercase hex"; exit 1; }
           fi
@@ -303,28 +265,28 @@ jobs:
           if [ "$ENABLE_KSU_DEBUG" = "true" ] && [ "$ENABLE_KSUN" != "true" ]; then
             echo "::error::enable_ksu_debug=true requires enable_ksun=true"; exit 1
           fi
-          # SUSFS
-          [[ "$IN_SUSFS_REPO" =~ ^https://[A-Za-z0-9._~:/@-]+$ ]] || { echo "::error::susfs_repo must be an https URL (got '$IN_SUSFS_REPO')"; exit 1; }
-          [[ "$IN_SUSFS_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad susfs_ref '$IN_SUSFS_REF'"; exit 1; }
-          if [ -n "$IN_SUSFS_SHA" ]; then
-            [[ "$IN_SUSFS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::susfs_sha must be 40 lowercase hex"; exit 1; }
+          # SUSFS: repo/ref/SHA are env constants; validate them here so a bad edit fails before anything is fetched.
+          [[ "$SUSFS_REPO" =~ ^https://[A-Za-z0-9._~:/@-]+$ ]] || { echo "::error::SUSFS_REPO must be an https URL (got '$SUSFS_REPO')"; exit 1; }
+          [[ "$SUSFS_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad SUSFS_REF '$SUSFS_REF'"; exit 1; }
+          if [ -n "$SUSFS_SHA" ]; then
+            [[ "$SUSFS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::SUSFS_SHA must be 40 lowercase hex"; exit 1; }
           else
-            echo "::warning::susfs_sha empty — SUSFS will follow the tip of '$IN_SUSFS_REF' (UNVERIFIED). Pin the resolved SHA afterwards."
+            echo "::warning::SUSFS_SHA is empty — SUSFS will follow the tip of '$SUSFS_REF' (UNVERIFIED). Pin the resolved SHA in the env block afterwards."
           fi
           if [ "$ENABLE_SUSFS" = "true" ] && [ "$ENABLE_KSUN" != "true" ]; then
             echo "::error::enable_susfs=true requires enable_ksun=true (CONFIG_KSU_SUSFS depends on KSU)"; exit 1
           fi
           if [ "$ENABLE_SUSFS_SUS_SU" = "true" ] && [ "$ENABLE_SUSFS" != "true" ]; then
-            echo "::error::enable_susfs_sus_su=true requires enable_susfs=true"; exit 1
+            echo "::error::ENABLE_SUSFS_SUS_SU=true requires enable_susfs=true"; exit 1
           fi
           if [ -n "$IN_CLANG22_SHA256" ]; then
             [[ "$IN_CLANG22_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::clang22_sha256 must be 64 hex"; exit 1; }
           fi
-          if [ -n "$IN_CLANG22_URL" ]; then
-            [[ "$IN_CLANG22_URL" =~ ^https://[A-Za-z0-9._~:/@-]+$ ]] || { echo "::error::clang22_url must be an https URL"; exit 1; }
+          if [ -n "$CLANG22_URL" ]; then
+            [[ "$CLANG22_URL" =~ ^https://[A-Za-z0-9._~:/@-]+$ ]] || { echo "::error::CLANG22_URL must be an https URL"; exit 1; }
           fi
-          if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ] && [ -z "$IN_CLANG22_URL" ]; then
-            echo "::notice::clang22_url empty — deriving $CLANG_ARCHIVE/clang-$CLANG22_REV.tar.gz (existence UNVERIFIED; supply clang22_url if it 404s)"
+          if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ] && [ -z "$CLANG22_URL" ]; then
+            echo "::notice::CLANG22_URL empty — deriving $CLANG_ARCHIVE/clang-$CLANG22_REV.tar.gz (existence UNVERIFIED; set CLANG22_URL in the env block if it 404s)"
           fi
           echo "inputs OK"
 
@@ -352,15 +314,18 @@ jobs:
           esac
           [[ "$FINAL_BRAND" =~ ^-[A-Za-z0-9._+@:-]+$ ]] || { echo "::error::brand '$FINAL_BRAND' must start with '-' and use [A-Za-z0-9._+@:-]"; exit 1; }
           case "$FINAL_BRAND" in *JustinLin099*) echo "::error::brand must not contain JustinLin099"; exit 1 ;; esac
-          if [ "$IN_BUILD_DATE" = "Other" ]; then
-            FINAL_DATE="$IN_CUSTOM_BUILD_DATE"
-            if [ -z "$FINAL_DATE" ]; then
+          case "$IN_BUILD_DATE" in
+            "")
               FINAL_DATE="$BUILD_DATE_DEFAULT"
-              echo "::warning::build_date=Other with empty custom_build_date — using fixed default '$FINAL_DATE'"
-            fi
-          else
-            FINAL_DATE="$(date -u '+%a %b %-d %H:%M:%S UTC %Y')"
-          fi
+              echo "::warning::build_date empty — using fixed default '$FINAL_DATE'"
+              ;;
+            "Now"|"now")
+              FINAL_DATE="$(date -u '+%a %b %-d %H:%M:%S UTC %Y')"
+              ;;
+            *)
+              FINAL_DATE="$IN_BUILD_DATE"
+              ;;
+          esac
           [[ "$FINAL_DATE" =~ ^[A-Za-z0-9\ :+._-]+$ ]] || { echo "::error::bad build date '$FINAL_DATE'"; exit 1; }
           date -d "$FINAL_DATE" >/dev/null 2>&1 || { echo "::error::build date '$FINAL_DATE' is not parseable by date(1)"; exit 1; }
           {
@@ -484,9 +449,7 @@ jobs:
           REV=""
           case "$IN_TOOLCHAIN" in
             aosp|aosp19)
-              if [ -n "$CLANG_REV_INPUT" ]; then REV="$CLANG_REV_INPUT"
-              elif [ "$IN_TOOLCHAIN" = "aosp19" ]; then REV="$CLANG19_REV"
-              else REV="$CLANG20_REV"; fi
+              if [ "$IN_TOOLCHAIN" = "aosp19" ]; then REV="$CLANG19_REV"; else REV="$CLANG20_REV"; fi
               KEY="tc-aosp-clang-$REV"
               ;;
             clang-22.0.2-r596125)
@@ -544,12 +507,12 @@ jobs:
               REV="$CLANG22_REV"
               CLANG_ROOT="$TC/aosp/clang-$REV"
               if [ "$CACHED" != "true" ] || [ ! -x "$CLANG_ROOT/bin/clang" ]; then
-                URL="$IN_CLANG22_URL"
+                URL="$CLANG22_URL"
                 if [ -z "$URL" ]; then URL="$CLANG_ARCHIVE/clang-$REV.tar.gz"; fi
                 echo "clang $CLANG22_VERSION ($REV) archive: $URL"
                 rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
                 if ! curl -fL --retry 2 --connect-timeout 20 "$URL" -o "$TC/clang22.tar.gz"; then
-                  echo "::error::could not download clang $CLANG22_VERSION archive from $URL. Verify r$CLANG22_REV exists and/or pass the clang22_url input."
+                  echo "::error::could not download clang $CLANG22_VERSION archive from $URL. Verify r$CLANG22_REV exists and/or set CLANG22_URL in the env block."
                   exit 1
                 fi
                 if [ -n "$IN_CLANG22_SHA256" ]; then
@@ -621,40 +584,40 @@ jobs:
           # ---- 1. resolve the pin. heads, then tags, then the exact SHA. Never silently follow a different ref.
           resolve_ref() {
             local r="$1"
-            if git -C "$SF" fetch -q --depth=1 "$IN_SUSFS_REPO" "refs/heads/$r" 2>/dev/null; then return 0; fi
-            if git -C "$SF" fetch -q --depth=1 "$IN_SUSFS_REPO" "refs/tags/$r" 2>/dev/null; then return 0; fi
+            if git -C "$SF" fetch -q --depth=1 "$SUSFS_REPO" "refs/heads/$r" 2>/dev/null; then return 0; fi
+            if git -C "$SF" fetch -q --depth=1 "$SUSFS_REPO" "refs/tags/$r" 2>/dev/null; then return 0; fi
             return 1
           }
-          if ! resolve_ref "$IN_SUSFS_REF"; then
-            echo "::error::susfs_ref '$IN_SUSFS_REF' is neither a branch nor a tag in $IN_SUSFS_REPO"
+          if ! resolve_ref "$SUSFS_REF"; then
+            echo "::error::SUSFS_REF '$SUSFS_REF' is neither a branch nor a tag in $SUSFS_REPO"
             exit 1
           fi
           REF_TIP="$(git -C "$SF" rev-parse FETCH_HEAD)"
-          if [ -n "$IN_SUSFS_SHA" ]; then
-            if [ "$REF_TIP" = "$IN_SUSFS_SHA" ]; then
+          if [ -n "$SUSFS_SHA" ]; then
+            if [ "$REF_TIP" = "$SUSFS_SHA" ]; then
               :
-            elif git -C "$SF" fetch -q --depth=1 "$IN_SUSFS_REPO" "$IN_SUSFS_SHA" 2>/dev/null; then
-              [ "$(git -C "$SF" rev-parse FETCH_HEAD)" = "$IN_SUSFS_SHA" ] || { echo "::error::fetched commit is not $IN_SUSFS_SHA"; exit 1; }
+            elif git -C "$SF" fetch -q --depth=1 "$SUSFS_REPO" "$SUSFS_SHA" 2>/dev/null; then
+              [ "$(git -C "$SF" rev-parse FETCH_HEAD)" = "$SUSFS_SHA" ] || { echo "::error::fetched commit is not $SUSFS_SHA"; exit 1; }
             else
-              echo "::error::susfs_sha $IN_SUSFS_SHA not reachable in $IN_SUSFS_REPO, and '$IN_SUSFS_REF' tip is $REF_TIP"
+              echo "::error::SUSFS_SHA $SUSFS_SHA not reachable in $SUSFS_REPO, and '$SUSFS_REF' tip is $REF_TIP"
               exit 1
             fi
           else
-            echo "::warning::SUSFS is NOT pinned: following '$IN_SUSFS_REF' tip $REF_TIP. Set susfs_sha to this value to pin."
+            echo "::warning::SUSFS is NOT pinned: following '$SUSFS_REF' tip $REF_TIP. Set SUSFS_SHA to this value to pin."
           fi
           git -C "$SF" checkout -q FETCH_HEAD
           SUSFS_HEAD="$(git -C "$SF" rev-parse HEAD)"
-          echo "SUSFS source: $IN_SUSFS_REPO @ $SUSFS_HEAD ($(git -C "$SF" log -1 --format='%h %ad %s' --date=short))"
+          echo "SUSFS source: $SUSFS_REPO @ $SUSFS_HEAD ($(git -C "$SF" log -1 --format='%h %ad %s' --date=short))"
           echo "SUSFS_HEAD=$SUSFS_HEAD" >> "$GITHUB_ENV"
 
           # ---- 2. layout: core file (fs/ or kernel/), headers, patch dirs
           if [ -s "$SF/fs/susfs.c" ]; then SRC_REL=fs; elif [ -s "$SF/kernel/susfs.c" ]; then SRC_REL=kernel; else
-            echo "::error::$IN_SUSFS_REPO@$SUSFS_HEAD has neither fs/susfs.c nor kernel/susfs.c"; exit 1; fi
+            echo "::error::$SUSFS_REPO@$SUSFS_HEAD has neither fs/susfs.c nor kernel/susfs.c"; exit 1; fi
           for f in include/linux/susfs.h include/linux/susfs_def.h; do
-            [ -s "$SF/$f" ] || { echo "::error::$f missing in $IN_SUSFS_REPO@$SUSFS_HEAD"; exit 1; }
+            [ -s "$SF/$f" ] || { echo "::error::$f missing in $SUSFS_REPO@$SUSFS_HEAD"; exit 1; }
           done
           PATCHDIR="$SF/kernel_patches"
-          [ -d "$PATCHDIR" ] || { echo "::error::no kernel_patches/ in $IN_SUSFS_REPO@$SUSFS_HEAD"; exit 1; }
+          [ -d "$PATCHDIR" ] || { echo "::error::no kernel_patches/ in $SUSFS_REPO@$SUSFS_HEAD"; exit 1; }
           GLUEDIR=""
           for d in "$PATCHDIR/KernelSU-Next" "$PATCHDIR/KernelSU"; do [ -d "$d" ] && { GLUEDIR="$d"; break; }; done
           [ -n "$GLUEDIR" ] || { echo "::error::no kernel_patches/KernelSU-Next (or KernelSU) glue patch directory"; exit 1; }
@@ -764,14 +727,14 @@ jobs:
           grep -qE '^KSU_SUSFS_(SUS_PATH|SUS_MOUNT|SUS_KSTAT)$' "$ART/susfs-symbols.txt" \
             || { echo "::error::this SUSFS revision lacks the core sus_path/sus_mount/sus_kstat symbols; expected name set changed"; exit 1; }
           {
-            echo "susfs repo : $IN_SUSFS_REPO"
+            echo "susfs repo : $SUSFS_REPO"
             echo "susfs commit: $SUSFS_HEAD ($(git -C "$SF" log -1 --format='%ad %s' --date=short))"
             echo "susfs version: ${SUSFS_VERSION:-unknown}"
             echo "core file: $SRC_REL/susfs.c"
             echo "fuzz-2 adaptations: $(cat "$ART/susfs-fuzz2.txt" 2>/dev/null | tr '\n' ' ' || echo none)"
             echo "namespace.c: $(grep -c 'susfs_sus_mount' fs/namespace.c) sus_mount sites, $(grep -cE 'ksu_' fs/namespace.c) ksu_ references preserved"
           } | tee "$ART/susfs-apply.txt"
-          echo "SUSFS applied: $IN_SUSFS_REPO @ $SUSFS_HEAD (${SUSFS_VERSION:-unknown})"
+          echo "SUSFS applied: $SUSFS_REPO @ $SUSFS_HEAD (${SUSFS_VERSION:-unknown})"
 
       - name: Apply NoMount v2.3.0-720 (upstream maxsteeel/nomount, no compat patch on 4.19)
         if: ${{ inputs.enable_nomount }}
@@ -1004,7 +967,7 @@ jobs:
               echo "::notice::OVERLAY_FS is not y in the resolved config: CONFIG_KSU_SUSFS_SUS_OVERLAYFS left off"
             fi
             if [ "$ENABLE_SUSFS_SUS_SU" = "true" ]; then
-              grep -qx 'CONFIG_SECCOMP=y' out/.config || { echo "::error::enable_susfs_sus_su=true needs CONFIG_SECCOMP=y in the resolved config"; exit 1; }
+              grep -qx 'CONFIG_SECCOMP=y' out/.config || { echo "::error::ENABLE_SUSFS_SUS_SU=true needs CONFIG_SECCOMP=y in the resolved config"; exit 1; }
               ./scripts/config --file out/.config -e KSU_SUSFS_SUS_SU
             fi
             ./scripts/config --file out/.config -d KSU_SUSFS_SUS_KSTAT_STATICALLY
@@ -1290,7 +1253,7 @@ jobs:
           if [ "$ENABLE_REKERNEL" = "true" ]; then
             grep -qE ' [Tt] rekernel_report_no_binder_rpc_code(\.[A-Za-z0-9_.]+)?$' out/System.map || { echo "::error::rekernel_report_no_binder_rpc_code not linked"; exit 1; }
           fi
-          # SUSFS must be linked, not merely compiled, and its call sites must be in the namespace/signal/fs paths.
+          # SUSFS must be linked, not merely compiled, and its call sites must be in the namespace/fs paths.
           if [ "$ENABLE_SUSFS" = "true" ]; then
             grep -qE ' [Tt] susfs_sus_mount(\.[A-Za-z0-9_.]+)?$' out/System.map || { echo "::error::susfs_sus_mount not linked into vmlinux"; exit 1; }
             grep -qE ' [Tt] susfs_sus_path(\.[A-Za-z0-9_.]+)?$' out/System.map || { echo "::error::susfs_sus_path not linked into vmlinux"; exit 1; }
@@ -1318,9 +1281,9 @@ jobs:
             echo "kernel head: $KERNEL_SHA"
             echo "ksun: $KSUN_HEAD ($KSUN_DESCRIBE)  hook mode: Kprobes (in-tree choice)"
             if [ "$ENABLE_SUSFS" = "true" ]; then
-              echo "susfs: $IN_SUSFS_REPO @ $SUSFS_HEAD version ${SUSFS_VERSION:-unknown}; fuzz-2 adaptations: $(cat "$ART/susfs-fuzz2.txt" 2>/dev/null | tr '\n' ' ' || echo none)"
+              echo "susfs: $SUSFS_REPO @ $SUSFS_HEAD version ${SUSFS_VERSION:-unknown}; fuzz-2 adaptations: $(cat "$ART/susfs-fuzz2.txt" 2>/dev/null | tr '\n' ' ' || echo none)"
               echo "susfs symbols enabled: KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_MAPS KSU_SUSFS_SUS_PROC KSU_SUSFS_SUS_PGRP KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS (no plain CONFIG_SUSFS exists in this integration)"
-              echo "susfs sus_su: $ENABLE_SUSFS_SUS_SU"
+              echo "susfs sus_su: $ENABLE_SUSFS_SUS_SU (env constant)"
             fi
             if [ "$ENABLE_NOMOUNT" = "true" ]; then echo "nomount: $NOMOUNT_TAG @ $NOMOUNT_SHA ($(grep -E 'define NOMOUNT_BASE_VERSION' fs/nomount/nomount.h)); needs the matching NoMount $NOMOUNT_TAG metamodule"; fi
             if [ "$ENABLE_BBG" = "true" ]; then echo "bbg: $BBG_REPO @ $BBG_SHA (BBG_BLOCK_BOOT/RECOVERY off)"; fi
@@ -1433,7 +1396,7 @@ jobs:
             echo "- toolchain: \`${TC_USED:-n/a}\` (requested \`$IN_TOOLCHAIN\`): $([ -x "${CLANG_ROOT:-/nonexistent}/bin/clang" ] && "$CLANG_ROOT/bin/clang" --version | head -n1 || echo n/a)"
             echo "- defconfig: \`$IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS\`  dtb: \`$DTB_NAME\`  lto_mode: \`$LTO_MODE\`"
             echo "- KernelSU-Next: \`${KSUN_HEAD:-n/a}\` (\`${KSUN_DESCRIBE:-n/a}\`), hook mode Kprobes (the branch's own choice), preinit runner: \`$ENABLE_KSU_PREINIT\`"
-            echo "- SUSFS: \`$IN_SUSFS_REPO\` @ \`${SUSFS_HEAD:-n/a}\` version \`${SUSFS_VERSION:-n/a}\` (enabled: $ENABLE_SUSFS, sus_su: $ENABLE_SUSFS_SUS_SU)"
+            echo "- SUSFS: \`$SUSFS_REPO\` @ \`${SUSFS_HEAD:-n/a}\` version \`${SUSFS_VERSION:-n/a}\` (enabled: $ENABLE_SUSFS, sus_su: $ENABLE_SUSFS_SUS_SU)"
             if [ -f "$ART/susfs-fuzz2.txt" ]; then echo "  - hunk adaptations (fuzz 2): \`$(tr '\n' ' ' < "$ART/susfs-fuzz2.txt")\`"; fi
             if [ -f "$ART/susfs-symbols.txt" ]; then echo "  - symbols this SUSFS revision defines: \`$(tr '\n' ' ' < "$ART/susfs-symbols.txt")\`"; fi
             if [ -f "$ART/susfs-conflict-audit.txt" ]; then echo "  - overlap audit:"; echo '```'; cat "$ART/susfs-conflict-audit.txt"; echo '```'; fi
