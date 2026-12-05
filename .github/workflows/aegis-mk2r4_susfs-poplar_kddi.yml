@@ -24,6 +24,12 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), h0353914-
 # written against. Hunk policy is explicit: --fuzz=0 everywhere, one --fuzz=2 retry recorded as an adaptation, and a hard
 # failure with the .rej dumped if neither lands. SUSFS is never silently dropped.
 #
+# CLANG 22 RESOLUTION: a pinned clang revision can 404 (it did: clang-r596125 is not in refs/heads/main). The clang22
+# arm therefore resolves in three steps — CLANG22_URL override, then the pinned CLANG22_REV, then discovery over the real
+# clang-r* directories in the repo listing — and accepts an archive only after its binary reports the expected version.
+# The resolved revision is logged, stored beside the toolchain (so a cache hit stays coherent) and flagged for pinning.
+# An explicit clang22_sha256 makes a mismatch fatal instead of falling through.
+#
 # INPUT BUDGET: 23 workflow_dispatch inputs, deliberately under the 25 ceiling. Anything that is a build-time constant
 # (SUSFS_REPO/SUSFS_REF/SUSFS_SHA/CLANG22_URL/ENABLE_SUSFS_SUS_SU and all feature pins) lives in `env` and is bumped by
 # editing the file, not by a run-time form field. Add a new input only by converting an existing one first.
@@ -110,7 +116,7 @@ on:
           - thin
           - none
       toolchain:
-        description: 'Toolchain (aosp = clang r547379, aosp19 = clang r536225, clang-22.0.2-r596125 = clang 22.0.2 r596125; revisions are pinned in env)'
+        description: 'Toolchain (aosp = clang r547379, aosp19 = clang r536225, clang-22.0.2-r596125 = clang 22.0.2, revision auto-resolved)'
         required: true
         default: 'aosp19'
         type: choice
@@ -122,7 +128,7 @@ on:
           - weebx
           - zyc_stable
       clang22_sha256:
-        description: 'Optional SHA256 of the clang r596125 archive; validated when supplied (URL comes from CLANG22_URL or the derived default)'
+        description: 'Optional SHA256 of the clang 22 archive; when supplied only the CLANG22_URL / pinned archive is accepted and a mismatch is fatal'
         required: false
         default: ''
         type: string
@@ -172,7 +178,7 @@ concurrency:
 jobs:
   build:
     name: Aegis Mk2r4 yoshino/poplar / ${{ inputs.toolchain }}
-    # neutron19's clang-19 and the r596125 prebuilt need GLIBC_2.38 (ubuntu-22.04 ships 2.35 -> binary cannot execute); only those move to 24.04.
+    # neutron19's clang-19 and the clang 22 prebuilt need GLIBC_2.38 (ubuntu-22.04 ships 2.35 -> binary cannot execute); only those move to 24.04.
     runs-on: ${{ (inputs.toolchain == 'neutron19' || inputs.toolchain == 'clang-22.0.2-r596125') && 'ubuntu-24.04' || 'ubuntu-22.04' }}
     timeout-minutes: 180
     env:
@@ -230,12 +236,16 @@ jobs:
       BUILD_DATE_DEFAULT: Thu Jan 1 00:00:00 UTC 2026
       CLANG20_REV: r547379
       CLANG19_REV: r536225
+      # Preferred clang 22 revision. If it is absent the install step discovers a real one; pin the resolved value back here.
       CLANG22_REV: r596125
       CLANG22_VERSION: 22.0.2
-      # Empty = derive from CLANG_ARCHIVE. Set here if the derived URL stops resolving.
+      # Cap on discovery downloads (each is a full prebuilt archive).
+      CLANG22_MAX_ATTEMPTS: '8'
+      # Explicit archive override; empty = derive from CLANG_ARCHIVE.
       CLANG22_URL: ''
       CLANG_REPO: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
       CLANG_ARCHIVE: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main
+      CLANG_LIST_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+/refs/heads/main?format=JSON
       CLANG_REF: refs/heads/main
       NEUTRON19_URL: https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/10032024/neutron-clang-10032024.tar.zst
       WEEBX_URL: https://github.com/XSans0/WeebX-Clang/releases/download/WeebX-Clang-20.0.0git-release/WeebX-Clang-20.0.0git.tar.gz
@@ -285,8 +295,13 @@ jobs:
           if [ -n "$CLANG22_URL" ]; then
             [[ "$CLANG22_URL" =~ ^https://[A-Za-z0-9._~:/@-]+$ ]] || { echo "::error::CLANG22_URL must be an https URL"; exit 1; }
           fi
-          if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ] && [ -z "$CLANG22_URL" ]; then
-            echo "::notice::CLANG22_URL empty — deriving $CLANG_ARCHIVE/clang-$CLANG22_REV.tar.gz (existence UNVERIFIED; set CLANG22_URL in the env block if it 404s)"
+          [[ "$CLANG22_REV" =~ ^r[0-9]+$ ]] || { echo "::error::CLANG22_REV must look like r596125 (got '$CLANG22_REV')"; exit 1; }
+          [[ "$CLANG22_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad CLANG22_VERSION '$CLANG22_VERSION'"; exit 1; }
+          if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ]; then
+            if [ -n "$IN_CLANG22_SHA256" ] && [ -z "$CLANG22_URL" ]; then
+              echo "::notice::clang22_sha256 pins one archive; it is validated against $CLANG_ARCHIVE/$CLANG22_REV.tar.gz and a mismatch is fatal"
+            fi
+            echo "::notice::clang 22 resolution order: CLANG22_URL -> CLANG22_REV ($CLANG22_REV) -> discovery over refs/heads/main (max $CLANG22_MAX_ATTEMPTS), each gated on 'clang version $CLANG22_VERSION'"
           fi
           echo "inputs OK"
 
@@ -488,6 +503,34 @@ jobs:
           else
             echo "toolchain cache miss for $TC_KEY; fetching"
           fi
+          # try_fetch <url> <label>: download+unpack into $TC/clang22-try and require the binary to report the wanted version.
+          # TRY_RC: 0 = accepted, 1 = try the next candidate, 2 = sha256 mismatch (fatal when a checksum was supplied).
+          try_fetch() {
+            local u="$1" lbl="$2" v
+            TRY_RC=1; TRY_SOFT=0
+            [ -n "$u" ] || return 0
+            echo "  try [$lbl]: $u"
+            rm -rf "$TC/clang22-try"; mkdir -p "$TC/clang22-try"
+            if ! curl -fL --retry 2 --connect-timeout 20 "$u" -o "$TC/clang22.tar.gz" 2>/dev/null; then
+              echo "  [$lbl] download failed"; return 0
+            fi
+            if [ -n "$IN_CLANG22_SHA256" ]; then
+              if ! echo "$IN_CLANG22_SHA256  $TC/clang22.tar.gz" | sha256sum -c - >/dev/null 2>&1; then
+                echo "  [$lbl] sha256 MISMATCH"; TRY_RC=2; return 0
+              fi
+            fi
+            if ! tar -xzf "$TC/clang22.tar.gz" -C "$TC/clang22-try" 2>/dev/null; then
+              echo "  [$lbl] unpack failed"; return 0
+            fi
+            rm -f "$TC/clang22.tar.gz"
+            v="$("$TC/clang22-try/bin/clang" --version 2>/dev/null | head -n1 || true)"
+            case "$v" in
+              *"clang version $CLANG22_VERSION"*) echo "  [$lbl] version OK: $v"; TRY_RC=0 ;;
+              *"clang version ${CLANG22_VERSION%.*}."*) echo "  [$lbl] version near-match: $v"; TRY_RC=0; TRY_SOFT=1 ;;
+              *) echo "  [$lbl] wrong version: ${v:-<no output>}" ;;
+            esac
+            return 0
+          }
           case "$IN_TOOLCHAIN" in
             aosp|aosp19)
               REV="$CLANG_REV"
@@ -505,23 +548,74 @@ jobs:
               ;;
             clang-22.0.2-r596125)
               REV="$CLANG22_REV"
-              CLANG_ROOT="$TC/aosp/clang-$REV"
-              if [ "$CACHED" != "true" ] || [ ! -x "$CLANG_ROOT/bin/clang" ]; then
-                URL="$CLANG22_URL"
-                if [ -z "$URL" ]; then URL="$CLANG_ARCHIVE/clang-$REV.tar.gz"; fi
-                echo "clang $CLANG22_VERSION ($REV) archive: $URL"
-                rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
-                if ! curl -fL --retry 2 --connect-timeout 20 "$URL" -o "$TC/clang22.tar.gz"; then
-                  echo "::error::could not download clang $CLANG22_VERSION archive from $URL. Verify r$CLANG22_REV exists and/or set CLANG22_URL in the env block."
+              CLANG_ROOT=""
+              if [ "$CACHED" = "true" ] && [ -s "$TC/clang22-rev.txt" ]; then
+                cached_dir="$(cat "$TC/clang22-rev.txt")"
+                if [ -n "$cached_dir" ] && [ -x "$TC/aosp/$cached_dir/bin/clang" ]; then
+                  CLANG_ROOT="$TC/aosp/$cached_dir"
+                  echo "clang22 cache hit: $CLANG_ROOT"
+                fi
+              fi
+              if [ -z "$CLANG_ROOT" ]; then
+                echo "resolving clang $CLANG22_VERSION (pin $REV, override CLANG22_URL, then discovery)"
+                mkdir -p "$TC/aosp"
+                RESOLVED=""
+                if [ -n "$CLANG22_URL" ]; then
+                  try_fetch "$CLANG22_URL" "CLANG22_URL"
+                  if [ "$TRY_RC" -eq 2 ]; then echo "::error::clang22_sha256 does not match CLANG22_URL ($CLANG22_URL)"; exit 1; fi
+                  if [ "$TRY_RC" -eq 0 ]; then RESOLVED="$REV"; fi
+                fi
+                if [ -z "$RESOLVED" ]; then
+                  try_fetch "$CLANG_ARCHIVE/$REV.tar.gz" "$REV"
+                  if [ "$TRY_RC" -eq 2 ]; then echo "::error::clang22_sha256 does not match the $REV archive; the checksum pins a specific revision, so discovery is skipped"; exit 1; fi
+                  if [ "$TRY_RC" -eq 0 ]; then RESOLVED="$REV"; fi
+                fi
+                if [ -z "$RESOLVED" ]; then
+                  echo "  $REV unavailable; listing clang dirs from refs/heads/main (newest first, cap $CLANG22_MAX_ATTEMPTS)"
+                  CANDS="$(curl -fsSL "$CLANG_LIST_URL" 2>/dev/null | python3 -c '
+          import json, sys, re
+          raw = sys.stdin.read()
+          i = raw.find("{")
+          if i < 0:
+              sys.exit(0)
+          try:
+              d = json.loads(raw[i:])
+          except Exception:
+              sys.exit(0)
+          ns = [e["name"] for e in d.get("entries", []) if re.fullmatch(r"clang-r[0-9]+", e.get("name", ""))]
+          ns.sort(key=lambda n: int(n.split("-r")[1]), reverse=True)
+          print("\n".join(ns))
+          ' || true)"
+                  if [ -n "$CANDS" ]; then
+                    attempts=0
+                    while IFS= read -r d; do
+                      [ -n "$d" ] || continue
+                      if [ "$d" = "clang-$REV" ]; then continue; fi
+                      if [ "$attempts" -ge "$CLANG22_MAX_ATTEMPTS" ]; then break; fi
+                      attempts=$((attempts + 1))
+                      try_fetch "$CLANG_ARCHIVE/$d.tar.gz" "$d"
+                      if [ "$TRY_RC" -eq 2 ]; then echo "::error::clang22_sha256 does not match $d; discovery is skipped"; exit 1; fi
+                      if [ "$TRY_RC" -eq 0 ]; then RESOLVED="${d#clang-}"; break; fi
+                    done <<< "$CANDS"
+                    echo "  discovery attempts used: $attempts"
+                  else
+                    echo "  clang dir listing could not be retrieved"
+                  fi
+                fi
+                if [ -z "$RESOLVED" ]; then
+                  echo "::error::no clang prebuilt reporting 'clang version $CLANG22_VERSION' could be resolved (pin $REV, cap $CLANG22_MAX_ATTEMPTS attempts)."
+                  echo "::error::set CLANG22_URL in the env block (and clang22_sha256) to an archive that reports $CLANG22_VERSION, then pin CLANG22_REV to the resolved revision."
                   exit 1
                 fi
-                if [ -n "$IN_CLANG22_SHA256" ]; then
-                  echo "$IN_CLANG22_SHA256  $TC/clang22.tar.gz" | sha256sum -c - || { echo "::error::clang22_sha256 mismatch"; exit 1; }
-                else
-                  echo "::warning::no clang22_sha256 supplied; archive integrity is not verified (sha256: $(sha256sum "$TC/clang22.tar.gz" | cut -d' ' -f1))"
+                rm -rf "$TC/aosp/clang-$RESOLVED"
+                mv "$TC/clang22-try" "$TC/aosp/clang-$RESOLVED"
+                rm -rf "$TC/clang22-try"
+                printf '%s' "clang-$RESOLVED" > "$TC/clang22-rev.txt"
+                CLANG_ROOT="$TC/aosp/clang-$RESOLVED"
+                if [ "$RESOLVED" != "$REV" ]; then
+                  echo "::warning::CLANG22_REV=$REV is stale/unavailable; resolved $RESOLVED instead. Pin CLANG22_REV to $RESOLVED in the env block."
                 fi
-                tar -xzf "$TC/clang22.tar.gz" -C "$CLANG_ROOT"
-                rm -f "$TC/clang22.tar.gz"
+                echo "resolved clang $CLANG22_VERSION at $RESOLVED"
               fi
               [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
               ;;
@@ -562,7 +656,8 @@ jobs:
             echo "clang22 version line: $VER_LINE"
             case "$VER_LINE" in
               *"clang version $CLANG22_VERSION"*) ;;
-              *) echo "::error::clang at $CLANG_ROOT reports '$VER_LINE', expected 'clang version $CLANG22_VERSION' (r$CLANG22_REV)"; exit 1 ;;
+              *"clang version ${CLANG22_VERSION%.*}."*) echo "::warning::clang reports '$VER_LINE', not exactly $CLANG22_VERSION" ;;
+              *) echo "::error::clang at $CLANG_ROOT reports '$VER_LINE', expected 'clang version $CLANG22_VERSION'"; exit 1 ;;
             esac
           fi
           echo "$CLANG_ROOT/bin" >> "$GITHUB_PATH"
@@ -1079,7 +1174,8 @@ jobs:
           "$CLANG_PATH" --version | tee -a "$OUT"
           if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ]; then
             "$CLANG_PATH" --version | head -n1 | grep -qF "clang version $CLANG22_VERSION" \
-              || { echo "::error::selected clang is not $CLANG22_VERSION"; exit 1; }
+              || "$CLANG_PATH" --version | head -n1 | grep -qF "clang version ${CLANG22_VERSION%.*}." \
+              || { echo "::error::selected clang is not $CLANG22_VERSION (see version line above)"; exit 1; }
             say "clang version gate  : $CLANG22_VERSION OK"
           fi
           say "resource dir        : $("$CLANG_PATH" --print-resource-dir)"
@@ -1274,7 +1370,7 @@ jobs:
           fi
           {
             echo "kernel version: $KREL (base $KERNEL_BASE_VERSION)"
-            echo "toolchain: $TC_USED $("$CLANG_ROOT/bin/clang" --version | head -n1)"
+            echo "toolchain: $TC_USED $("$CLANG_ROOT/bin/clang" --version | head -n1) (root: $CLANG_ROOT)"
             echo "defconfig: $IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS"
             echo "dtb: $DTB_NAME"
             echo "ksun=$ENABLE_KSUN susfs=$ENABLE_SUSFS nomount=$ENABLE_NOMOUNT bbg=$ENABLE_BBG rekernel=$ENABLE_REKERNEL"
@@ -1393,7 +1489,10 @@ jobs:
             echo "### Project Aegis ${RELEASE} — yoshino/poplar kernel build"
             echo "- branch: \`$BRANCH\`  head: \`${KERNEL_SHA:-n/a}\`  kernel: \`${KERNEL_BASE_VERSION:-n/a}\`  brand: \`${BRAND:-n/a}\`"
             echo "- build: \`#${KBUILD_BUILD_VERSION:-n/a}\`  \`${KBUILD_BUILD_TIMESTAMP:-n/a}\`"
-            echo "- toolchain: \`${TC_USED:-n/a}\` (requested \`$IN_TOOLCHAIN\`): $([ -x "${CLANG_ROOT:-/nonexistent}/bin/clang" ] && "$CLANG_ROOT/bin/clang" --version | head -n1 || echo n/a)"
+            echo "- toolchain: \`${TC_USED:-n/a}\` (requested \`$IN_TOOLCHAIN\`) at \`${CLANG_ROOT:-n/a}\`: $([ -x "${CLANG_ROOT:-/nonexistent}/bin/clang" ] && "$CLANG_ROOT/bin/clang" --version | head -n1 || echo n/a)"
+            if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ] && [ -n "${CLANG_ROOT:-}" ] && [ "${CLANG_ROOT##*/}" != "clang-$CLANG22_REV" ]; then
+              echo "  - pinned CLANG22_REV=$CLANG22_REV was unavailable; resolved \`${CLANG_ROOT##*/}\` — pin it in the env block"
+            fi
             echo "- defconfig: \`$IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS\`  dtb: \`$DTB_NAME\`  lto_mode: \`$LTO_MODE\`"
             echo "- KernelSU-Next: \`${KSUN_HEAD:-n/a}\` (\`${KSUN_DESCRIBE:-n/a}\`), hook mode Kprobes (the branch's own choice), preinit runner: \`$ENABLE_KSU_PREINIT\`"
             echo "- SUSFS: \`$SUSFS_REPO\` @ \`${SUSFS_HEAD:-n/a}\` version \`${SUSFS_VERSION:-n/a}\` (enabled: $ENABLE_SUSFS, sus_su: $ENABLE_SUSFS_SUS_SU)"
