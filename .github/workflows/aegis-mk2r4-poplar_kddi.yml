@@ -77,6 +77,15 @@ on:
         required: true
         default: 'msm8998-v2.1-yoshino-poplar_generic.dtb'
         type: string
+      lto_mode:
+        description: 'LTO: tree = what sony/yoshino.config asks for (full LTO + CFI, matches the branch build); thin = ThinLTO (less RAM); none = no LTO/CFI (diagnostic)'
+        required: true
+        default: 'tree'
+        type: choice
+        options:
+          - tree
+          - thin
+          - none
       toolchain:
         description: 'Toolchain'
         required: true
@@ -164,6 +173,7 @@ jobs:
       ENABLE_REKERNEL: ${{ inputs.enable_rekernel }}
       ENABLE_KSU_DEBUG: ${{ inputs.enable_ksu_debug }}
       IN_BASE_DEFCONFIG: ${{ inputs.base_defconfig }}
+      LTO_MODE: ${{ inputs.lto_mode }}
       IN_CONFIG_FRAGMENTS: ${{ inputs.config_fragments }}
       DTB_NAME: ${{ inputs.dtb_name }}
       IN_KSUN_SHA: ${{ inputs.ksun_sha }}
@@ -217,6 +227,7 @@ jobs:
           [[ "$IN_AK3_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad ak3_ref '$IN_AK3_REF'"; exit 1; }
           [[ "$IN_BASE_DEFCONFIG" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad base_defconfig"; exit 1; }
           [[ "$IN_CONFIG_FRAGMENTS" =~ ^[A-Za-z0-9._/\ -]+$ ]] || { echo "::error::bad config_fragments"; exit 1; }
+          [[ "$LTO_MODE" =~ ^(tree|thin|none)$ ]] || { echo "::error::bad lto_mode '$LTO_MODE'"; exit 1; }
           [[ "$DTB_NAME" =~ ^[A-Za-z0-9._-]+\.dtb$ ]] || { echo "::error::bad dtb_name '$DTB_NAME'"; exit 1; }
           if [ "$IN_TOOLCHAIN" != "aosp" ] && [ -n "$CLANG_REV_INPUT" ]; then
             echo "::notice::clang_rev ignored (toolchain=$IN_TOOLCHAIN)"
@@ -693,6 +704,11 @@ jobs:
           fi
           if [ "$ENABLE_REKERNEL" = "true" ]; then ./scripts/config --file out/.config -e REKERNEL -d REKERNEL_DEBUG; fi
           ./scripts/config --file out/.config --set-str LOCALVERSION "$BRAND" -d LOCALVERSION_AUTO
+          case "$LTO_MODE" in
+            tree) ;;
+            thin) ./scripts/config --file out/.config -e LTO_CLANG -e THINLTO ;;
+            none) ./scripts/config --file out/.config -d THINLTO -d CFI_CLANG -d LTO_CLANG -e LTO_NONE ;;
+          esac
           make "${MAKE_ARGS[@]}" olddefconfig </dev/null
           cp out/.config "$RUNNER_TEMP/config.pass1"
           make "${MAKE_ARGS[@]}" olddefconfig </dev/null
@@ -713,6 +729,10 @@ jobs:
           must "CONFIG_LOCALVERSION=\"$BRAND\""
           mustnot 'CONFIG_LOCALVERSION_AUTO=y'
           mustnot '.*JustinLin099.*'
+          case "$LTO_MODE" in
+            thin) must CONFIG_LTO_CLANG=y; must CONFIG_THINLTO=y ;;
+            none) mustnot 'CONFIG_LTO_CLANG=y'; mustnot 'CONFIG_CFI_CLANG=y' ;;
+          esac
           if [ "$ENABLE_KSUN" = "true" ]; then
             must CONFIG_KSU=y
             must CONFIG_KSU_KPROBES_HOOK=y
@@ -738,7 +758,7 @@ jobs:
           else
             mustnot 'CONFIG_REKERNEL=[ym]'
           fi
-          grep -E '^(# )?CONFIG_(KPROBES|KPROBE_EVENTS|KRETPROBES|KSU|NOMOUNT|BBG|REKERNEL|LSM|LTO_CLANG|CFI_CLANG|CGROUP_FREEZER|MACH_SONY_|BUILD_ARM64_APPENDED|LOCALVERSION)[A-Z_]*[= ]' out/.config
+          grep -E '^(# )?CONFIG_(KPROBES|KPROBE_EVENTS|KRETPROBES|KSU|NOMOUNT|BBG|REKERNEL|LSM|LTO_CLANG|THINLTO|CFI_CLANG|CGROUP_FREEZER|MACH_SONY_|BUILD_ARM64_APPENDED|LOCALVERSION)[A-Z_]*[= ]' out/.config
           if ! grep -qx 'CONFIG_LTO_CLANG=y' out/.config; then
             echo "::warning::CONFIG_LTO_CLANG did not resolve to y (sony/yoshino.config asks for it); the selected clang/lld may not satisfy CC_IS_CLANG && LD_IS_LLD"
           fi
@@ -779,6 +799,25 @@ jobs:
           done
           say "HOSTCC              : $(command -v gcc)  ($(gcc --version | sed -n '1p'))"
 
+      - name: Prepare build host (disk, swap) for the LTO link
+        shell: bash
+        run: |
+          set -uo pipefail
+          # The monolithic (full) LTO link of vmlinux.o is the memory peak; the Mk2r4 run 47457804602 died there (exit 143, runner shutdown signal).
+          echo "before: $(nproc) CPUs"; free -m; df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /mnt/swapfile /swapfile
+          AVAIL_G="$(df --output=avail -BG / | tail -1 | tr -dc '0-9')"
+          SWAP_G=$(( AVAIL_G > 40 ? 16 : (AVAIL_G > 28 ? 8 : 0) ))
+          if [ "$SWAP_G" -gt 0 ]; then
+            sudo fallocate -l "${SWAP_G}G" /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile \
+              || echo "::warning::could not create ${SWAP_G}G swap"
+          else
+            echo "::warning::only ${AVAIL_G}G free on / after cleanup; no swap added"
+          fi
+          echo "after:"; free -m; df -h / || true
+
       - name: Build Image.gz-dtb (poplar DTB only)
         shell: bash
         run: |
@@ -788,6 +827,9 @@ jobs:
           source "$RUNNER_TEMP/make-args.sh"
           : > "$ART/build.log"
           jobs="$(nproc)"
+          # Live memory telemetry in the step log (survives a killed runner, unlike artifacts).
+          ( while sleep 30; do echo "[mem] $(date -u +%T) $(free -m | awk '/^Mem:/{printf "used=%sM avail=%sM ",$3,$7} /^Swap:/{printf "swap_used=%sM",$3}') top: $(ps -eo rss=,comm= --sort=-rss | head -1 | awk '{printf "%dM %s",$1/1024,$2}')"; done ) &
+          SAMPLER=$!
           {
             echo "=== clang: $(clang --version | head -1)"
             echo "=== make kernelversion: $(make "${MAKE_ARGS[@]}" -s kernelversion)"
@@ -798,6 +840,7 @@ jobs:
             make -j"$jobs" "${MAKE_ARGS[@]}" Image.gz-dtb
           } 2>&1 | tee -a "$ART/build.log"
           rc="${PIPESTATUS[0]}"
+          kill "$SAMPLER" 2>/dev/null || true
           [ "$rc" -eq 0 ] || { echo "::error::kernel build failed (exit $rc); see build.log in the artifacts"; exit "$rc"; }
 
       - name: Verify outputs, brand, config and linked features; collect artifacts
@@ -859,6 +902,7 @@ jobs:
             echo "CONFIG_REKERNEL=$(cfgv REKERNEL)"
             echo "CONFIG_LSM=$(cfgv LSM)"
             echo "CONFIG_LTO_CLANG=$(cfgv LTO_CLANG)"
+            echo "CONFIG_THINLTO=$(cfgv THINLTO)"
             echo "CONFIG_CFI_CLANG=$(cfgv CFI_CLANG)"
           } > "$ART/final-config-values.txt"
           cat "$ART/final-config-values.txt"
@@ -985,6 +1029,13 @@ jobs:
           } >> "$GITHUB_ENV"
           unzip -l "$ZIP"
 
+      - name: Collect OOM / host evidence on failure
+        if: ${{ failure() || cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p "$ART"
+          { echo "--- free"; free -m; echo "--- df"; df -h / /mnt 2>/dev/null; echo "--- kernel log (OOM)"; sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -20; echo "--- tail build.log"; tail -n 30 "$ART/build.log" 2>/dev/null; } | tee "$ART/failure-evidence.txt" || true
+
       - name: Summary
         if: always()
         shell: bash
@@ -994,7 +1045,7 @@ jobs:
             echo "- branch: \`$BRANCH\`  head: \`${KERNEL_SHA:-n/a}\`  kernel: \`${KERNEL_BASE_VERSION:-n/a}\`  brand: \`${BRAND:-n/a}\`"
             echo "- build: \`#${KBUILD_BUILD_VERSION:-n/a}\`  \`${KBUILD_BUILD_TIMESTAMP:-n/a}\`"
             echo "- toolchain: \`${TC_USED:-n/a}\` (requested \`$IN_TOOLCHAIN\`): $([ -x "${CLANG_ROOT:-/nonexistent}/bin/clang" ] && "$CLANG_ROOT/bin/clang" --version | head -n1 || echo n/a)"
-            echo "- defconfig: \`$IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS\`  dtb: \`$DTB_NAME\`"
+            echo "- defconfig: \`$IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS\`  dtb: \`$DTB_NAME\`  lto_mode: \`$LTO_MODE\`"
             echo "- KernelSU-Next: \`${KSUN_HEAD:-n/a}\` (\`${KSUN_DESCRIBE:-n/a}\`), hook mode Kprobes (the branch's own choice)"
             echo "- NoMount: \`$NOMOUNT_TAG\` @ \`$NOMOUNT_SHA\` (enabled: $ENABLE_NOMOUNT)"
             echo "- Baseband-guard: \`$BBG_REPO\` @ \`$BBG_SHA\` (enabled: $ENABLE_BBG)"
