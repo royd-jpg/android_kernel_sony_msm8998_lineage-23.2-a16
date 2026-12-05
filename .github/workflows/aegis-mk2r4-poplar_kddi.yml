@@ -62,6 +62,11 @@ on:
         required: true
         default: false
         type: boolean
+      enable_ksu_preinit:
+        description: 'KernelSU-Next preinit runner (needs `make headers_install`; embeds a static runner PID 1 execs before userspace). false = build with KSU_NO_PREINIT as before.'
+        required: true
+        default: true
+        type: boolean
       base_defconfig:
         description: 'Base defconfig under arch/arm64/configs'
         required: true
@@ -172,6 +177,7 @@ jobs:
       ENABLE_BBG: ${{ inputs.enable_bbg }}
       ENABLE_REKERNEL: ${{ inputs.enable_rekernel }}
       ENABLE_KSU_DEBUG: ${{ inputs.enable_ksu_debug }}
+      ENABLE_KSU_PREINIT: ${{ inputs.enable_ksu_preinit }}
       IN_BASE_DEFCONFIG: ${{ inputs.base_defconfig }}
       LTO_MODE: ${{ inputs.lto_mode }}
       IN_CONFIG_FRAGMENTS: ${{ inputs.config_fragments }}
@@ -839,6 +845,10 @@ jobs:
             # On this tree it only exists after `prepare`, so run both before the parallel build.
             make -j"$jobs" "${MAKE_ARGS[@]}" prepare &&
             make -j"$jobs" "${MAKE_ARGS[@]}" security/selinux/ &&
+            # KernelSU-Next preinit: Kbuild enables the runner only if $(objtree)/usr/include/linux/unistd.h exists (CONFIG_HEADERS_INSTALL on GKI).
+            if [ "$ENABLE_KSUN" = "true" ] && [ "$ENABLE_KSU_PREINIT" = "true" ]; then
+              make -j"$jobs" "${MAKE_ARGS[@]}" headers_install && [ -f out/usr/include/linux/unistd.h ]
+            fi &&
             make -j"$jobs" "${MAKE_ARGS[@]}" Image.gz-dtb
           } 2>&1 | tee -a "$ART/build.log"
           rc="${PIPESTATUS[0]}"
@@ -933,8 +943,16 @@ jobs:
           if [ "$ENABLE_REKERNEL" = "true" ]; then
             grep -qE ' [Tt] rekernel_report_no_binder_rpc_code(\.[A-Za-z0-9_.]+)?$' out/System.map || { echo "::error::rekernel_report_no_binder_rpc_code not linked"; exit 1; }
           fi
-          if grep -q 'preinit disabled' "$ART/build.log"; then
-            echo "::warning::KernelSU-Next preinit runner is disabled (out/usr/include not installed on this tree); evidence for the manager side is UNVERIFIED"
+          if [ "$ENABLE_KSUN" = "true" ]; then
+            if [ "$ENABLE_KSU_PREINIT" = "true" ]; then
+              grep -q 'preinit enabled' "$ART/build.log" || { echo "::error::enable_ksu_preinit=true but Kbuild did not enable preinit (see build.log)"; exit 1; }
+              R=out/drivers/kernelsu/preinit/runner.elf
+              [ -s "$R" ] || { echo "::error::$R missing"; exit 1; }
+              readelf -h "$R" | grep -q 'AArch64' || { echo "::error::$R is not an AArch64 ELF"; readelf -h "$R" | head -12; exit 1; }
+              echo "KernelSU-Next preinit runner: $(stat -c%s "$R") bytes, $(readelf -h "$R" | sed -n 's/^ *Type: *//p')"
+            elif grep -q 'preinit disabled' "$ART/build.log"; then
+              echo "::notice::KernelSU-Next preinit disabled by input (enable_ksu_preinit=false)"
+            fi
           fi
           {
             echo "kernel version: $KREL (base $KERNEL_BASE_VERSION)"
@@ -1050,7 +1068,7 @@ jobs:
             echo "- build: \`#${KBUILD_BUILD_VERSION:-n/a}\`  \`${KBUILD_BUILD_TIMESTAMP:-n/a}\`"
             echo "- toolchain: \`${TC_USED:-n/a}\` (requested \`$IN_TOOLCHAIN\`): $([ -x "${CLANG_ROOT:-/nonexistent}/bin/clang" ] && "$CLANG_ROOT/bin/clang" --version | head -n1 || echo n/a)"
             echo "- defconfig: \`$IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS\`  dtb: \`$DTB_NAME\`  lto_mode: \`$LTO_MODE\`"
-            echo "- KernelSU-Next: \`${KSUN_HEAD:-n/a}\` (\`${KSUN_DESCRIBE:-n/a}\`), hook mode Kprobes (the branch's own choice)"
+            echo "- KernelSU-Next: \`${KSUN_HEAD:-n/a}\` (\`${KSUN_DESCRIBE:-n/a}\`), hook mode Kprobes (the branch's own choice), preinit runner: \`$ENABLE_KSU_PREINIT\`"
             echo "- NoMount: \`$NOMOUNT_TAG\` @ \`$NOMOUNT_SHA\` (enabled: $ENABLE_NOMOUNT)"
             echo "- Baseband-guard: \`$BBG_REPO\` @ \`$BBG_SHA\` (enabled: $ENABLE_BBG)"
             echo "- Re:Kernel: driver \`faryx@$FARYX_SHA\` + 4.19 binder/signal call sites (enabled: $ENABLE_REKERNEL)"
