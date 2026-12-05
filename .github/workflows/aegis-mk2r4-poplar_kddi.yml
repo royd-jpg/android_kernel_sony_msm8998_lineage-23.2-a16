@@ -1,4 +1,4 @@
-name: Project Aegis Mk2r3 — Build Kernel (Xperia XZ1 SOV36 poplar_kddi, LineageOS 24.0 tree + KernelSU-Next legacy-poplar / SUSFS / NoMount v2.3.0-720 / Baseband-guard / Re:Kernel) → AnyKernel3 ZIP
+name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), h0353914-yoshino/android_kernel_sony_msm8998 branch lineage-24.0_ksu (Linux 4.19.325, LineageOS 24 / Android 17) + KernelSU-Next (legacy, in-tree gitlink, Kprobes hook mode) / NoMount v2.3.0-720 / Baseband-guard / Re:Kernel -> AnyKernel3 ZIP
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), h0353914-yoshino/android_kernel_sony_msm8998
