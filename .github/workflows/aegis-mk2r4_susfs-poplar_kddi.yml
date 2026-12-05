@@ -1,0 +1,1468 @@
+name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), h0353914-yoshino/android_kernel_sony_msm8998 branch lineage-24.0_ksu (Linux 4.19.325, LineageOS 24 / Android 17) + KernelSU-Next (legacy, in-tree gitlink, Kprobes hook mode) / SUSFS / NoMount v2.3.0-720 / Baseband-guard / Re:Kernel -> AnyKernel3 ZIP
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), h0353914-yoshino/android_kernel_sony_msm8998
+# branch lineage-24.0_ksu (Linux 4.19.325, LineageOS 24 / Android 17) + KernelSU-Next (legacy, in-tree gitlink, Kprobes hook mode)
+# / SUSFS / NoMount v2.3.0-720 / Baseband-guard / Re:Kernel -> AnyKernel3 ZIP
+#
+# Ported from Mk2r3 (Linux 4.4.302, lineage-23.2-poplar). Everything below was checked against the real branch
+# (HEAD 4eaa6d137643, "ksu: integrate KernelSU-Next at latest legacy"):
+#   * Linux is 4.19.325, not 4.4: the Mk2r3 4.4 NoMount compat port, the 4.4 SUSFS/faryx hunks and the 4.4 seccomp patch
+#     do not apply and are NOT carried over (see "Changes from Mk2r3" in the hand-over notes).
+#   * KernelSU-Next is already wired in-tree (drivers/kernelsu -> ../KernelSU-Next/kernel, drivers/Makefile, drivers/Kconfig,
+#     gitlink e5f5ec99 = tip of KernelSU-Next `legacy`), and arch/arm64/configs/sony/yoshino.config already sets
+#     CONFIG_KPROBES=y, CONFIG_KSU_KPROBES_HOOK=y, # CONFIG_KSU_MANUAL_HOOK. The workflow preserves that and does not re-integrate it.
+#   * The tree has no poplar_kddi DTB (only msm8998-v2.1-yoshino-poplar_generic.dtb); `dtb_name` is therefore an input.
+#   * `defconfig` alone does not select ARCH_MSM8998/SELinux; vendor/msm8998-perf_defconfig + sony/yoshino.config +
+#     sony/poplar.config resolves to MACH_SONY_POPLAR=y, SECURITY_SELINUX=y, KPROBES=y, KSU=y.
+#
+# SUSFS (Mk2r4): the previous revision of this workflow never cloned, patched, wired, enabled or verified SUSFS at all —
+# it was absent, not broken. SUSFS is now applied as the FIRST integration, before NoMount/BBG/Re:Kernel, because
+#   * its `sus_mount` hunks touch fs/namespace.c + fs/internal.h, which KernelSU-Next already edits for CONFIG_KSU, and
+#   * its series may touch fs/Makefile + fs/Kconfig, which the NoMount step appends to.
+# Applying SUSFS onto the branch's own context (and the others after it) keeps every hunk anchored to what the patch was
+# written against. Hunk policy is explicit: --fuzz=0 everywhere, one --fuzz=2 retry recorded as an adaptation, and a hard
+# failure with the .rej dumped if neither lands. SUSFS is never silently dropped.
+#
+# EVIDENCE STANDARD: compile level (per-object, clang 18 on a scratch copy) plus the compile/link/config gates below.
+#   Nothing here is boot-, flash- or root-tested.
+# ─────────────────────────────────────────────────────────────────────────────
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: 'Kernel branch to build'
+        required: true
+        default: 'lineage-24.0_ksu'
+        type: string
+      kernel_sha:
+        description: 'Require this exact branch HEAD (40 lowercase hex); empty = whatever the branch is'
+        required: false
+        default: ''
+        type: string
+      ksun_sha:
+        description: 'KernelSU-Next commit override (40 hex, must exist in the submodule history); empty = the in-tree gitlink, which must equal KSUN_GITLINK_EXPECT'
+        required: false
+        default: ''
+        type: string
+      enable_ksun:
+        description: 'KernelSU-Next'
+        required: true
+        default: true
+        type: boolean
+      enable_susfs:
+        description: 'SUSFS (susfs4ksu core + KernelSU-Next glue + sus_mount). Requires enable_ksun.'
+        required: true
+        default: true
+        type: boolean
+      enable_susfs_sus_su:
+        description: 'SUSFS sus_su (needs CONFIG_SECCOMP=y and the seccomp hunks; off = smaller blast radius)'
+        required: true
+        default: false
+        type: boolean
+      susfs_repo:
+        description: 'SUSFS source repository (must carry a kernel-4.19 compatible branch and kernel_patches/KernelSU-Next)'
+        required: true
+        default: 'https://github.com/faryx/susfs4ksu.git'
+        type: string
+      susfs_ref:
+        description: 'SUSFS branch or tag to resolve (heads then tags). Resolved commit is logged.'
+        required: true
+        default: 'kernel-4.19'
+        type: string
+      susfs_sha:
+        description: 'SUSFS commit pin (40 lowercase hex). Empty = use the tip of susfs_ref and warn (UNVERIFIED).'
+        required: false
+        default: ''
+        type: string
+      enable_nomount:
+        description: 'NoMount v2.3.0-720'
+        required: true
+        default: true
+        type: boolean
+      enable_bbg:
+        description: 'Baseband-guard'
+        required: true
+        default: true
+        type: boolean
+      enable_rekernel:
+        description: 'Re:Kernel'
+        required: true
+        default: true
+        type: boolean
+      enable_ksu_debug:
+        description: 'KernelSU DEBUG build (CONFIG_KSU_DEBUG). DIAGNOSTIC ONLY; never for a daily-driver zip.'
+        required: true
+        default: false
+        type: boolean
+      enable_ksu_preinit:
+        description: 'KernelSU-Next preinit runner (needs `make headers_install`; embeds a static runner PID 1 execs before userspace). false = build with KSU_NO_PREINIT as before.'
+        required: true
+        default: true
+        type: boolean
+      base_defconfig:
+        description: 'Base defconfig under arch/arm64/configs'
+        required: true
+        default: 'vendor/msm8998-perf_defconfig'
+        type: string
+      config_fragments:
+        description: 'Space-separated config fragments merged on top of base_defconfig'
+        required: true
+        default: 'sony/yoshino.config sony/poplar.config'
+        type: string
+      dtb_name:
+        description: 'DTB to append (must be the only DTB the resolved config builds)'
+        required: true
+        default: 'msm8998-v2.1-yoshino-poplar_generic.dtb'
+        type: string
+      lto_mode:
+        description: 'LTO: tree = what sony/yoshino.config asks for (full LTO + CFI, matches the branch build); thin = ThinLTO (less RAM); none = no LTO/CFI (diagnostic)'
+        required: true
+        default: 'tree'
+        type: choice
+        options:
+          - tree
+          - thin
+          - none
+      toolchain:
+        description: 'Toolchain'
+        required: true
+        default: 'aosp19'
+        type: choice
+        options:
+          - aosp
+          - aosp19
+          - clang-22.0.2-r596125
+          - neutron19
+          - weebx
+          - zyc_stable
+      clang_rev:
+        description: 'Clang revision for toolchain=aosp (rNNNNNN); empty = CLANG20_REV'
+        required: false
+        default: ''
+        type: string
+      clang22_url:
+        description: 'Override the clang r596125 archive URL (empty = derived from CLANG_ARCHIVE). Use if the derived URL cannot be resolved.'
+        required: false
+        default: ''
+        type: string
+      clang22_sha256:
+        description: 'Optional SHA256 of the clang r596125 archive; validated when supplied'
+        required: false
+        default: ''
+        type: string
+      brand:
+        description: 'Localversion suffix; -am2x[git7] expands to -am2x<sha7>, Other uses custom_brand'
+        required: true
+        default: '-am2x[git7]'
+        type: string
+      custom_brand:
+        description: 'Brand used when brand=Other (must start with -)'
+        required: false
+        default: ''
+        type: string
+      build_user:
+        description: 'KBUILD_BUILD_USER'
+        required: true
+        default: 'T0001'
+        type: string
+      build_host:
+        description: 'KBUILD_BUILD_HOST'
+        required: true
+        default: 'A2R4A17'
+        type: string
+      build_version:
+        description: 'KBUILD_BUILD_VERSION'
+        required: true
+        default: '1'
+        type: string
+      build_date:
+        description: 'Build timestamp'
+        required: true
+        default: 'Other'
+        type: choice
+        options:
+          - "Now"
+          - "Other"
+      custom_build_date:
+        description: "Custom build timestamp, date(1) style e.g. 'Wed Oct 28 12:00:00 UTC 2026' — only if build_date=Other"
+        required: false
+        default: 'Mon Nov 16 10:36:49 PST 2026'
+        type: string
+      ak3_ref:
+        description: "AnyKernel3 upstream branch or tag (osm0sis/AnyKernel3). Resolved commit is logged. Default master is mutable."
+        required: false
+        default: "master"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aegis-mk2r4-${{ inputs.branch }}-${{ inputs.toolchain }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Aegis Mk2r4 yoshino/poplar / ${{ inputs.toolchain }}
+    # neutron19's clang-19 and the r596125 prebuilt need GLIBC_2.38 (ubuntu-22.04 ships 2.35 -> binary cannot execute); only those move to 24.04.
+    runs-on: ${{ (inputs.toolchain == 'neutron19' || inputs.toolchain == 'clang-22.0.2-r596125') && 'ubuntu-24.04' || 'ubuntu-22.04' }}
+    timeout-minutes: 180
+    env:
+      RELEASE: Mk2r4
+      AEGIS_PROJECT: MK2R4
+      KDIR: ${{ github.workspace }}/kernel
+      ART: ${{ github.workspace }}/artifacts
+      DIST: ${{ github.workspace }}/dist
+      TC: ${{ github.workspace }}/toolchains
+      BRANCH: ${{ inputs.branch }}
+      ENABLE_KSUN: ${{ inputs.enable_ksun }}
+      ENABLE_SUSFS: ${{ inputs.enable_susfs }}
+      ENABLE_SUSFS_SUS_SU: ${{ inputs.enable_susfs_sus_su }}
+      ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
+      ENABLE_BBG: ${{ inputs.enable_bbg }}
+      ENABLE_REKERNEL: ${{ inputs.enable_rekernel }}
+      ENABLE_KSU_DEBUG: ${{ inputs.enable_ksu_debug }}
+      ENABLE_KSU_PREINIT: ${{ inputs.enable_ksu_preinit }}
+      IN_BASE_DEFCONFIG: ${{ inputs.base_defconfig }}
+      LTO_MODE: ${{ inputs.lto_mode }}
+      IN_CONFIG_FRAGMENTS: ${{ inputs.config_fragments }}
+      DTB_NAME: ${{ inputs.dtb_name }}
+      IN_KSUN_SHA: ${{ inputs.ksun_sha }}
+      # KernelSU-Next `legacy` tip = the gitlink on lineage-24.0_ksu @ 4eaa6d137643 (git describe: v3.4.0-legacy-33-ge5f5ec99)
+      KSUN_GITLINK_EXPECT: e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
+      IN_KERNEL_SHA: ${{ inputs.kernel_sha }}
+      # SUSFS: 4.19 branch of susfs4ksu. The SUSFS_VERSION string, the actual Kconfig symbol list and the resolved
+      # commit are all printed and archived; nothing about the revision is assumed.
+      IN_SUSFS_REPO: ${{ inputs.susfs_repo }}
+      IN_SUSFS_REF: ${{ inputs.susfs_ref }}
+      IN_SUSFS_SHA: ${{ inputs.susfs_sha }}
+      # NoMount: upstream kernel/src builds on 4.19.325 without any compat patch (verified at compile level)
+      NOMOUNT_REPO: https://github.com/maxsteeel/nomount.git
+      NOMOUNT_TAG: v2.3.0-720
+      NOMOUNT_SHA: ab93ee32a589ccb021257b3c1f280e058520d844
+      NOMOUNT_PROTO: 23
+      # Baseband-guard: upstream (vc-teahouse), main @ 2026-11-23. The tree has DEFINE_LSM + LSM blobs, so no SELinux patch is needed.
+      BBG_REPO: https://github.com/vc-teahouse/Baseband-guard.git
+      BBG_SHA: 48d9fdea643bcb41d204541400e9d8656b97a54f
+      # Re:Kernel: in-tree driver (drivers/net/rekernel) from faryx@a9b98d40, plus 4.19 binder/signal call sites (Sakion's LKM is GKI-only)
+      FARYX_REPO: https://github.com/faryx/android_kernel_sony_msm8998.git
+      FARYX_SHA: a9b98d40658ebcf97522a517b806b71b3415a150
+      IN_TOOLCHAIN: ${{ inputs.toolchain }}
+      CLANG_REV_INPUT: ${{ inputs.clang_rev }}
+      IN_CLANG22_URL: ${{ inputs.clang22_url }}
+      IN_CLANG22_SHA256: ${{ inputs.clang22_sha256 }}
+      IN_BRAND: ${{ inputs.brand }}
+      IN_CUSTOM_BRAND: ${{ inputs.custom_brand }}
+      IN_BUILD_USER: ${{ inputs.build_user }}
+      IN_BUILD_HOST: ${{ inputs.build_host }}
+      IN_AK3_REF: ${{ inputs.ak3_ref }}
+      IN_BUILD_VERSION: ${{ inputs.build_version }}
+      IN_BUILD_DATE: ${{ inputs.build_date }}
+      IN_CUSTOM_BUILD_DATE: ${{ inputs.custom_build_date }}
+      BUILD_DATE_DEFAULT: Thu Jan 1 00:00:00 UTC 2026
+      CLANG20_REV: r547379
+      CLANG19_REV: r536225
+      CLANG22_REV: r596125
+      CLANG22_VERSION: 22.0.2
+      CLANG_REPO: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86
+      CLANG_ARCHIVE: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/main
+      CLANG_REF: refs/heads/main
+      NEUTRON19_URL: https://github.com/Neutron-Toolchains/clang-build-catalogue/releases/download/10032024/neutron-clang-10032024.tar.zst
+      WEEBX_URL: https://github.com/XSans0/WeebX-Clang/releases/download/WeebX-Clang-20.0.0git-release/WeebX-Clang-20.0.0git.tar.gz
+      WEEBX_SHA256: a2ac878d7f26fc1ac7d90d1330e4e34b62676d3a2326673b78b7799e1d8a0a7c
+      ZYC_LINK_URL: https://raw.githubusercontent.com/ZyCromerZ/Clang/main/Clang-main-link.txt
+      AK3_REPO: https://github.com/osm0sis/AnyKernel3.git
+    steps:
+      - name: Validate inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$IN_TOOLCHAIN" =~ ^(aosp|aosp19|clang-22\.0\.2-r596125|neutron19|weebx|zyc_stable)$ ]] || { echo "::error::bad toolchain '$IN_TOOLCHAIN'"; exit 1; }
+          if [ "$IN_TOOLCHAIN" = "aosp" ] && [ -n "$CLANG_REV_INPUT" ]; then
+            [[ "$CLANG_REV_INPUT" =~ ^r[0-9]+[a-z]?$ ]] || { echo "::error::clang_rev must look like r547379 (got '$CLANG_REV_INPUT')"; exit 1; }
+          fi
+          [[ "$IN_BUILD_USER" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad build_user '$IN_BUILD_USER'"; exit 1; }
+          [[ "$IN_BUILD_HOST" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad build_host '$IN_BUILD_HOST'"; exit 1; }
+          [[ "$IN_BUILD_VERSION" =~ ^[0-9]+$ ]] || { echo "::error::build_version must be digits"; exit 1; }
+          [[ "$IN_AK3_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad ak3_ref '$IN_AK3_REF'"; exit 1; }
+          [[ "$IN_BASE_DEFCONFIG" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad base_defconfig"; exit 1; }
+          [[ "$IN_CONFIG_FRAGMENTS" =~ ^[A-Za-z0-9._/\ -]+$ ]] || { echo "::error::bad config_fragments"; exit 1; }
+          [[ "$LTO_MODE" =~ ^(tree|thin|none)$ ]] || { echo "::error::bad lto_mode '$LTO_MODE'"; exit 1; }
+          [[ "$DTB_NAME" =~ ^[A-Za-z0-9._-]+\.dtb$ ]] || { echo "::error::bad dtb_name '$DTB_NAME'"; exit 1; }
+          if [ "$IN_TOOLCHAIN" != "aosp" ] && [ -n "$CLANG_REV_INPUT" ]; then
+            echo "::notice::clang_rev ignored (toolchain=$IN_TOOLCHAIN)"
+          fi
+          if [ -n "$IN_KERNEL_SHA" ]; then
+            [[ "$IN_KERNEL_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::kernel_sha must be 40 lowercase hex"; exit 1; }
+          fi
+          if [ -n "$IN_KSUN_SHA" ]; then
+            [[ "$IN_KSUN_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::ksun_sha must be 40 lowercase hex"; exit 1; }
+          fi
+          if [ "$ENABLE_KSU_DEBUG" = "true" ] && [ "$ENABLE_KSUN" != "true" ]; then
+            echo "::error::enable_ksu_debug=true requires enable_ksun=true"; exit 1
+          fi
+          # SUSFS
+          [[ "$IN_SUSFS_REPO" =~ ^https://[A-Za-z0-9._~:/@-]+$ ]] || { echo "::error::susfs_repo must be an https URL (got '$IN_SUSFS_REPO')"; exit 1; }
+          [[ "$IN_SUSFS_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "::error::bad susfs_ref '$IN_SUSFS_REF'"; exit 1; }
+          if [ -n "$IN_SUSFS_SHA" ]; then
+            [[ "$IN_SUSFS_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::susfs_sha must be 40 lowercase hex"; exit 1; }
+          else
+            echo "::warning::susfs_sha empty — SUSFS will follow the tip of '$IN_SUSFS_REF' (UNVERIFIED). Pin the resolved SHA afterwards."
+          fi
+          if [ "$ENABLE_SUSFS" = "true" ] && [ "$ENABLE_KSUN" != "true" ]; then
+            echo "::error::enable_susfs=true requires enable_ksun=true (CONFIG_KSU_SUSFS depends on KSU)"; exit 1
+          fi
+          if [ "$ENABLE_SUSFS_SUS_SU" = "true" ] && [ "$ENABLE_SUSFS" != "true" ]; then
+            echo "::error::enable_susfs_sus_su=true requires enable_susfs=true"; exit 1
+          fi
+          if [ -n "$IN_CLANG22_SHA256" ]; then
+            [[ "$IN_CLANG22_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::clang22_sha256 must be 64 hex"; exit 1; }
+          fi
+          if [ -n "$IN_CLANG22_URL" ]; then
+            [[ "$IN_CLANG22_URL" =~ ^https://[A-Za-z0-9._~:/@-]+$ ]] || { echo "::error::clang22_url must be an https URL"; exit 1; }
+          fi
+          if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ] && [ -z "$IN_CLANG22_URL" ]; then
+            echo "::notice::clang22_url empty — deriving $CLANG_ARCHIVE/clang-$CLANG22_REV.tar.gz (existence UNVERIFIED; supply clang22_url if it 404s)"
+          fi
+          echo "inputs OK"
+
+      - uses: actions/checkout@v4
+        with:
+          repository: h0353914-yoshino/android_kernel_sony_msm8998
+          ref: ${{ inputs.kernel_sha != '' && inputs.kernel_sha || inputs.branch }}
+          path: kernel
+          fetch-depth: 1
+          submodules: false
+
+      - name: Resolve brand and build stamp
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHA="$(git -C "$KDIR" rev-parse HEAD)"
+          GIT7="${SHA:0:7}"
+          if [ -n "$IN_KERNEL_SHA" ]; then
+            [ "$SHA" = "$IN_KERNEL_SHA" ] || { echo "::error::branch HEAD $SHA != kernel_sha $IN_KERNEL_SHA"; exit 1; }
+          fi
+          case "$IN_BRAND" in
+            "Other")        FINAL_BRAND="$IN_CUSTOM_BRAND" ;;
+            "-am2x[git7]")  FINAL_BRAND="-am2x${GIT7}" ;;
+            *)              FINAL_BRAND="$IN_BRAND" ;;
+          esac
+          [[ "$FINAL_BRAND" =~ ^-[A-Za-z0-9._+@:-]+$ ]] || { echo "::error::brand '$FINAL_BRAND' must start with '-' and use [A-Za-z0-9._+@:-]"; exit 1; }
+          case "$FINAL_BRAND" in *JustinLin099*) echo "::error::brand must not contain JustinLin099"; exit 1 ;; esac
+          if [ "$IN_BUILD_DATE" = "Other" ]; then
+            FINAL_DATE="$IN_CUSTOM_BUILD_DATE"
+            if [ -z "$FINAL_DATE" ]; then
+              FINAL_DATE="$BUILD_DATE_DEFAULT"
+              echo "::warning::build_date=Other with empty custom_build_date — using fixed default '$FINAL_DATE'"
+            fi
+          else
+            FINAL_DATE="$(date -u '+%a %b %-d %H:%M:%S UTC %Y')"
+          fi
+          [[ "$FINAL_DATE" =~ ^[A-Za-z0-9\ :+._-]+$ ]] || { echo "::error::bad build date '$FINAL_DATE'"; exit 1; }
+          date -d "$FINAL_DATE" >/dev/null 2>&1 || { echo "::error::build date '$FINAL_DATE' is not parseable by date(1)"; exit 1; }
+          {
+            echo "KBUILD_BUILD_VERSION=$IN_BUILD_VERSION"
+            echo "KBUILD_BUILD_TIMESTAMP=$FINAL_DATE"
+            echo "BRAND=$FINAL_BRAND"
+            echo "KERNEL_SHA=$SHA"
+            echo "KBUILD_BUILD_USER=$IN_BUILD_USER"
+            echo "KBUILD_BUILD_HOST=$IN_BUILD_HOST"
+          } >> "$GITHUB_ENV"
+          echo "brand=$FINAL_BRAND  kernel HEAD=$SHA  user=$IN_BUILD_USER  host=$IN_BUILD_HOST  ver=#$IN_BUILD_VERSION  ts=$FINAL_DATE"
+
+      - name: Preflight (KernelSU-Next pin and tree audit)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          mkdir -p "$ART" "$TC" "$DIST"
+          # --- kernel version: every anchor below was verified on 4.19.325 only
+          V="$(sed -n 's/^VERSION = //p' Makefile | head -1).$(sed -n 's/^PATCHLEVEL = //p' Makefile | head -1)"
+          SUB="$(sed -n 's/^SUBLEVEL = //p' Makefile | head -1)"
+          echo "kernel base version: $V.$SUB"
+          [ "$V" = "4.19" ] || { echo "::error::tree is Linux $V.$SUB; Mk2r4 call-site anchors were verified on 4.19.x only"; exit 1; }
+          echo "KERNEL_BASE_VERSION=$V.$SUB" >> "$GITHUB_ENV"
+          # --- config inputs
+          [ -f "arch/arm64/configs/$IN_BASE_DEFCONFIG" ] || { echo "::error::arch/arm64/configs/$IN_BASE_DEFCONFIG not found"; exit 1; }
+          for f in $IN_CONFIG_FRAGMENTS; do
+            [ -f "arch/arm64/configs/$f" ] || { echo "::error::fragment arch/arm64/configs/$f not found"; exit 1; }
+          done
+          # --- DTB: must be in the Makefile and the .dts must exist (vendor/qcom on this tree)
+          DTSDIR="arch/arm64/boot/dts/vendor/qcom"
+          [ -f "$DTSDIR/${DTB_NAME%.dtb}.dts" ] || { echo "::error::$DTSDIR/${DTB_NAME%.dtb}.dts not found (this tree has no poplar_kddi DTB; see dtb_name)"; exit 1; }
+          grep -q "$DTB_NAME" "$DTSDIR/Makefile" || { echo "::error::DTB rule for $DTB_NAME missing in $DTSDIR/Makefile"; exit 1; }
+          echo "DTS_REL=vendor/qcom/${DTB_NAME%.dtb}" >> "$GITHUB_ENV"
+          # --- KernelSU-Next: already integrated in-tree; verify instead of re-integrating
+          grep -q 'KernelSU-Next' .gitmodules || { echo "::error::KernelSU-Next missing from .gitmodules"; exit 1; }
+          [ -L drivers/kernelsu ] || { echo "::error::drivers/kernelsu symlink missing"; exit 1; }
+          grep -q 'CONFIG_KSU) += kernelsu/' drivers/Makefile || { echo "::error::drivers/Makefile does not build kernelsu/"; exit 1; }
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig || { echo "::error::drivers/Kconfig does not source kernelsu/Kconfig"; exit 1; }
+          [ -f include/linux/kernelsu_legacy_compat.h ] || { echo "::error::include/linux/kernelsu_legacy_compat.h missing"; exit 1; }
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git submodule sync --recursive
+          # Full history + tags on purpose: KSUN Kbuild derives KSU_VERSION from `git rev-list --count` and the tag from `git describe`.
+          git submodule update --init KernelSU-Next
+          git -C KernelSU-Next fetch --tags --quiet || true
+          status="$(git submodule status KernelSU-Next)"
+          echo "submodule: $status"
+          case "$status" in [-+U]*) echo "::error::KernelSU-Next not at the recorded gitlink ($status)"; exit 1 ;; esac
+          GITLINK="$(git -C KernelSU-Next rev-parse HEAD)"
+          if [ -n "$IN_KSUN_SHA" ]; then
+            git -C KernelSU-Next cat-file -e "$IN_KSUN_SHA^{commit}" || { echo "::error::$IN_KSUN_SHA not in the KernelSU-Next submodule history"; exit 1; }
+            git -C KernelSU-Next checkout -q --detach "$IN_KSUN_SHA"
+            echo "::warning::KernelSU-Next overridden: gitlink $GITLINK -> $IN_KSUN_SHA (only $KSUN_GITLINK_EXPECT is compile-verified)"
+          elif [ "$GITLINK" != "$KSUN_GITLINK_EXPECT" ]; then
+            echo "::error::in-tree KernelSU-Next gitlink is $GITLINK, expected pin $KSUN_GITLINK_EXPECT. Update KSUN_GITLINK_EXPECT after review, or pass ksun_sha."; exit 1
+          fi
+          KSUN_HEAD="$(git -C KernelSU-Next rev-parse HEAD)"
+          echo "KSUN_HEAD=$KSUN_HEAD" >> "$GITHUB_ENV"
+          echo "KSUN_DESCRIBE=$(git -C KernelSU-Next describe --tags --always)" >> "$GITHUB_ENV"
+          echo "KSUN commit: $KSUN_HEAD  describe: $(git -C KernelSU-Next describe --tags --always)  commits: $(git -C KernelSU-Next rev-list --count HEAD)"
+          [ -f drivers/kernelsu/Kconfig ] || { echo "::error::drivers/kernelsu/Kconfig unreachable through symlink"; exit 1; }
+          grep -q 'KSU_KPROBES_HOOK' drivers/kernelsu/Kconfig || { echo "::error::this KernelSU-Next revision has no KSU_KPROBES_HOOK option"; exit 1; }
+          # The branch's own hook mode (Kprobes) must be what the config fragments ask for.
+          HOOKCFG=0
+          for f in $IN_CONFIG_FRAGMENTS; do
+            if grep -q '^CONFIG_KSU_KPROBES_HOOK=y' "arch/arm64/configs/$f"; then HOOKCFG=1; fi
+          done
+          [ "$HOOKCFG" = "1" ] || echo "::warning::no fragment sets CONFIG_KSU_KPROBES_HOOK=y; Configure will force it"
+          # --- pristine w.r.t. the features this workflow adds (SUSFS first, then the other three)
+          if [ -e fs/nomount ] || [ -e Baseband-guard ] || [ -e security/baseband-guard ] || [ -e drivers/net/rekernel ] || [ -e include/net/rekernel.h ]; then
+            echo "::error::tree already has NoMount / Baseband-guard / Re:Kernel files (this workflow adds them to a pristine tree)"; exit 1
+          fi
+          if hits="$(grep -rIlE 'CONFIG_(NOMOUNT|BBG|REKERNEL|KSU_SUSFS)' arch/arm64/configs || true)"; [ -n "$hits" ]; then
+            echo "::warning::defconfigs already mention NOMOUNT/BBG/REKERNEL/KSU_SUSFS (Configure forces them explicitly):"; echo "$hits"
+          fi
+          if [ -e fs/susfs.c ] || [ -e include/linux/susfs.h ] || [ -e kernel/susfs.c ]; then
+            if [ "$ENABLE_SUSFS" = "true" ]; then
+              echo "::error::tree already contains SUSFS files; the SUSFS step expects a pristine (SUSFS-free) tree"; exit 1
+            fi
+            echo "::warning::tree contains SUSFS files but enable_susfs=false — they will not be wired or enabled"
+          fi
+          # --- conflict audit: files SUSFS's sus_mount and KernelSU-Next both touch. Recorded, not fatal:
+          # the SUSFS step runs first and fails loudly per-hunk if the context really diverged.
+          : > "$ART/susfs-conflict-audit.txt"
+          for f in fs/namespace.c fs/internal.h include/linux/seccomp.h; do
+            [ -f "$f" ] || { echo "::error::$f missing"; exit 1; }
+            printf '%s: ksu_markers=%s susfs_markers=%s\n' "$f" \
+              "$(grep -cE 'CONFIG_KSU|ksu_' "$f" || true)" "$(grep -c 'susfs' "$f" || true)" | tee -a "$ART/susfs-conflict-audit.txt"
+          done
+          # --- anchors the Re:Kernel call sites and NoMount wiring need (this tree)
+          chk() { grep -qF -- "$2" "$1" || { echo "::error::anchor missing in $1: '$2'"; exit 1; }; }
+          chk drivers/android/binder.c '#include "dbitmap.h"'
+          chk kernel/signal.c 'enum pid_type type)'
+          chk include/linux/freezer.h 'cgroup_freezing'
+          chk include/linux/lsm_hooks.h '#define DEFINE_LSM(lsm)'
+          chk include/linux/lsm_hooks.h 'lbs_cred'
+          chk security/selinux/include/objsec.h 'selinux_blob_sizes'
+          chk include/linux/xattr.h 'xattr_full_name'
+          grep -q '^endmenu' fs/Kconfig || { echo "::error::fs/Kconfig has no endmenu"; exit 1; }
+          grep -q '^endmenu' security/Kconfig || { echo "::error::security/Kconfig has no endmenu"; exit 1; }
+          grep -q 'endif # NETDEVICES' drivers/net/Kconfig || { echo "::error::drivers/net/Kconfig has no 'endif # NETDEVICES'"; exit 1; }
+          echo "preflight OK"
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          # arm-linux-gnueabi: CONFIG_COMPAT_VDSO=y (sony/yoshino.config) needs the 32-bit GNU binutils.
+          # zstd: Neutron archives are .tar.zst.  zip/unzip: AnyKernel3 packaging + verification.  patch: SUSFS series.
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev zlib1g-dev make gcc g++ perl python3 cpio kmod \
+            xz-utils lz4 zstd zip unzip git curl ca-certificates patch \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi
+
+      - name: Resolve toolchain cache key
+        shell: bash
+        run: |
+          set -euo pipefail
+          REV=""
+          case "$IN_TOOLCHAIN" in
+            aosp|aosp19)
+              if [ -n "$CLANG_REV_INPUT" ]; then REV="$CLANG_REV_INPUT"
+              elif [ "$IN_TOOLCHAIN" = "aosp19" ]; then REV="$CLANG19_REV"
+              else REV="$CLANG20_REV"; fi
+              KEY="tc-aosp-clang-$REV"
+              ;;
+            clang-22.0.2-r596125)
+              REV="$CLANG22_REV"
+              KEY="tc-aosp-clang-$REV"
+              ;;
+            neutron19) KEY="tc-neutron-10032024" ;;
+            weebx)     KEY="tc-weebx-20.0.0git" ;;
+            zyc_stable)
+              u="$(curl -fsSL "$ZYC_LINK_URL")"
+              [[ "$u" =~ ^https:// ]] || { echo "::error::bad zyc link '$u'"; exit 1; }
+              KEY="tc-zyc-$(printf '%s' "$u" | sha256sum | cut -c1-16)"
+              ;;
+            *) echo "::error::bad toolchain '$IN_TOOLCHAIN'"; exit 1 ;;
+          esac
+          { echo "TC_KEY=$KEY"; echo "CLANG_REV=$REV"; } >> "$GITHUB_ENV"
+          echo "toolchain cache key: $KEY"
+
+      - name: Restore toolchain cache
+        id: tc
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/toolchains
+          key: ${{ env.TC_KEY }}
+
+      - name: Install toolchain
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.tc.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$TC/bin"
+          CACHED="${CACHE_HIT:-false}"
+          if [ "$CACHED" = "true" ]; then
+            echo "toolchain cache hit for $TC_KEY"
+          else
+            echo "toolchain cache miss for $TC_KEY; fetching"
+          fi
+          case "$IN_TOOLCHAIN" in
+            aosp|aosp19)
+              REV="$CLANG_REV"
+              CLANG_ROOT="$TC/aosp/clang-$REV"
+              if [ "$CACHED" != "true" ] || [ ! -x "$CLANG_ROOT/bin/clang" ]; then
+                mkdir -p "$CLANG_ROOT"
+                if ! curl -fsSL "$CLANG_ARCHIVE/clang-$REV.tar.gz" | tar -xzf - -C "$CLANG_ROOT"; then
+                  echo "::warning::archive fetch failed for clang-$REV; falling back to a shallow clone"
+                  rm -rf "$CLANG_ROOT" "$TC/aospg"
+                  git clone -q --depth=1 -b "$CLANG_REF" "$CLANG_REPO" "$TC/aospg"
+                  CLANG_ROOT="$TC/aospg/clang-$REV"
+                fi
+              fi
+              [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
+              ;;
+            clang-22.0.2-r596125)
+              REV="$CLANG22_REV"
+              CLANG_ROOT="$TC/aosp/clang-$REV"
+              if [ "$CACHED" != "true" ] || [ ! -x "$CLANG_ROOT/bin/clang" ]; then
+                URL="$IN_CLANG22_URL"
+                if [ -z "$URL" ]; then URL="$CLANG_ARCHIVE/clang-$REV.tar.gz"; fi
+                echo "clang $CLANG22_VERSION ($REV) archive: $URL"
+                rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
+                if ! curl -fL --retry 2 --connect-timeout 20 "$URL" -o "$TC/clang22.tar.gz"; then
+                  echo "::error::could not download clang $CLANG22_VERSION archive from $URL. Verify r$CLANG22_REV exists and/or pass the clang22_url input."
+                  exit 1
+                fi
+                if [ -n "$IN_CLANG22_SHA256" ]; then
+                  echo "$IN_CLANG22_SHA256  $TC/clang22.tar.gz" | sha256sum -c - || { echo "::error::clang22_sha256 mismatch"; exit 1; }
+                else
+                  echo "::warning::no clang22_sha256 supplied; archive integrity is not verified (sha256: $(sha256sum "$TC/clang22.tar.gz" | cut -d' ' -f1))"
+                fi
+                tar -xzf "$TC/clang22.tar.gz" -C "$CLANG_ROOT"
+                rm -f "$TC/clang22.tar.gz"
+              fi
+              [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
+              ;;
+            neutron19)
+              CLANG_ROOT="$TC/neutron"
+              if [ "$CACHED" != "true" ] || [ ! -x "$CLANG_ROOT/bin/clang" ]; then
+                rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
+                curl -fsSL "$NEUTRON19_URL" -o "$TC/neutron.tar.zst"
+                tar --zstd -xf "$TC/neutron.tar.zst" -C "$CLANG_ROOT"
+              fi
+              [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
+              ;;
+            weebx)
+              CLANG_ROOT="$TC/weebx"
+              if [ "$CACHED" != "true" ] || [ -z "$(find "$CLANG_ROOT" -maxdepth 3 -type f -name clang 2>/dev/null)" ]; then
+                rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
+                curl -fsSL "$WEEBX_URL" -o "$TC/weebx.tar.gz"
+                echo "$WEEBX_SHA256  $TC/weebx.tar.gz" | sha256sum -c -
+                tar -xzf "$TC/weebx.tar.gz" -C "$CLANG_ROOT"
+              fi
+              CLANG_ROOT="$(find "$CLANG_ROOT" -maxdepth 3 -type d -name bin | head -n1 | xargs dirname)"
+              ;;
+            zyc_stable)
+              CLANG_ROOT="$TC/zyc"
+              if [ "$CACHED" != "true" ] || [ -z "$(find "$CLANG_ROOT" -maxdepth 3 -type f -name clang 2>/dev/null)" ]; then
+                url="$(curl -fsSL "$ZYC_LINK_URL")"
+                [[ "$url" =~ ^https:// ]] || { echo "::error::bad zyc link '$url'"; exit 1; }
+                rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
+                curl -fsSL "$url" -o "$TC/zyc.tar.gz"
+                tar -xzf "$TC/zyc.tar.gz" -C "$CLANG_ROOT"
+              fi
+              CLANG_ROOT="$(find "$CLANG_ROOT" -maxdepth 3 -type d -name bin | head -n1 | xargs dirname)"
+              ;;
+          esac
+          # A prebuilt can silently be the wrong revision (or a stale cache entry): assert the version before any compile.
+          if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ]; then
+            VER_LINE="$("$CLANG_ROOT/bin/clang" --version | head -n1)"
+            echo "clang22 version line: $VER_LINE"
+            case "$VER_LINE" in
+              *"clang version $CLANG22_VERSION"*) ;;
+              *) echo "::error::clang at $CLANG_ROOT reports '$VER_LINE', expected 'clang version $CLANG22_VERSION' (r$CLANG22_REV)"; exit 1 ;;
+            esac
+          fi
+          echo "$CLANG_ROOT/bin" >> "$GITHUB_PATH"
+          ln -sf "$CLANG_ROOT/bin/clang" "$TC/bin/clang"
+          ln -sf "$CLANG_ROOT/bin/ld.lld" "$TC/bin/ld.lld" 2>/dev/null || true
+          { echo "TC_USED=$IN_TOOLCHAIN"; echo "CLANG_ROOT=$CLANG_ROOT"; } >> "$GITHUB_ENV"
+          "$CLANG_ROOT/bin/clang" --version | head -n1
+
+      - name: Apply SUSFS (susfs4ksu core + KernelSU-Next glue + sus_mount), before NoMount/BBG/Re:Kernel
+        if: ${{ inputs.enable_susfs }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          SF="$RUNNER_TEMP/susfs"
+          rm -rf "$SF"; mkdir -p "$SF" "$ART"
+          git -C "$SF" init -q
+
+          # ---- 1. resolve the pin. heads, then tags, then the exact SHA. Never silently follow a different ref.
+          resolve_ref() {
+            local r="$1"
+            if git -C "$SF" fetch -q --depth=1 "$IN_SUSFS_REPO" "refs/heads/$r" 2>/dev/null; then return 0; fi
+            if git -C "$SF" fetch -q --depth=1 "$IN_SUSFS_REPO" "refs/tags/$r" 2>/dev/null; then return 0; fi
+            return 1
+          }
+          if ! resolve_ref "$IN_SUSFS_REF"; then
+            echo "::error::susfs_ref '$IN_SUSFS_REF' is neither a branch nor a tag in $IN_SUSFS_REPO"
+            exit 1
+          fi
+          REF_TIP="$(git -C "$SF" rev-parse FETCH_HEAD)"
+          if [ -n "$IN_SUSFS_SHA" ]; then
+            if [ "$REF_TIP" = "$IN_SUSFS_SHA" ]; then
+              :
+            elif git -C "$SF" fetch -q --depth=1 "$IN_SUSFS_REPO" "$IN_SUSFS_SHA" 2>/dev/null; then
+              [ "$(git -C "$SF" rev-parse FETCH_HEAD)" = "$IN_SUSFS_SHA" ] || { echo "::error::fetched commit is not $IN_SUSFS_SHA"; exit 1; }
+            else
+              echo "::error::susfs_sha $IN_SUSFS_SHA not reachable in $IN_SUSFS_REPO, and '$IN_SUSFS_REF' tip is $REF_TIP"
+              exit 1
+            fi
+          else
+            echo "::warning::SUSFS is NOT pinned: following '$IN_SUSFS_REF' tip $REF_TIP. Set susfs_sha to this value to pin."
+          fi
+          git -C "$SF" checkout -q FETCH_HEAD
+          SUSFS_HEAD="$(git -C "$SF" rev-parse HEAD)"
+          echo "SUSFS source: $IN_SUSFS_REPO @ $SUSFS_HEAD ($(git -C "$SF" log -1 --format='%h %ad %s' --date=short))"
+          echo "SUSFS_HEAD=$SUSFS_HEAD" >> "$GITHUB_ENV"
+
+          # ---- 2. layout: core file (fs/ or kernel/), headers, patch dirs
+          if [ -s "$SF/fs/susfs.c" ]; then SRC_REL=fs; elif [ -s "$SF/kernel/susfs.c" ]; then SRC_REL=kernel; else
+            echo "::error::$IN_SUSFS_REPO@$SUSFS_HEAD has neither fs/susfs.c nor kernel/susfs.c"; exit 1; fi
+          for f in include/linux/susfs.h include/linux/susfs_def.h; do
+            [ -s "$SF/$f" ] || { echo "::error::$f missing in $IN_SUSFS_REPO@$SUSFS_HEAD"; exit 1; }
+          done
+          PATCHDIR="$SF/kernel_patches"
+          [ -d "$PATCHDIR" ] || { echo "::error::no kernel_patches/ in $IN_SUSFS_REPO@$SUSFS_HEAD"; exit 1; }
+          GLUEDIR=""
+          for d in "$PATCHDIR/KernelSU-Next" "$PATCHDIR/KernelSU"; do [ -d "$d" ] && { GLUEDIR="$d"; break; }; done
+          [ -n "$GLUEDIR" ] || { echo "::error::no kernel_patches/KernelSU-Next (or KernelSU) glue patch directory"; exit 1; }
+          echo "core: $SRC_REL/susfs.c   glue dir: ${GLUEDIR#$SF/}"
+
+          # ---- 3. copy the core + headers in
+          cp -f "$SF/$SRC_REL/susfs.c" "$SRC_REL/susfs.c"
+          cp -f "$SF"/include/linux/susfs*.h include/linux/
+          echo "copied: $SRC_REL/susfs.c $(cd "$SF" && ls include/linux/susfs*.h | tr '\n' ' ')"
+
+          # ---- 4. version patch series, two-tier hunk policy
+          PATCHSET=()
+          shopt -s nullglob
+          for p in "$PATCHDIR"/*.patch; do PATCHSET+=("$p"); done
+          if [ "${#PATCHSET[@]}" -eq 0 ]; then
+            for p in "$PATCHDIR/4.19"/*.patch; do PATCHSET+=("$p"); done
+          fi
+          shopt -u nullglob
+          [ "${#PATCHSET[@]}" -gt 0 ] || { echo "::error::no kernel patch files under ${PATCHDIR#$SF/}"; exit 1; }
+          echo "patch series (${#PATCHSET[@]} files): $(for p in "${PATCHSET[@]}"; do basename "$p"; done | tr '\n' ' ')"
+
+          FAILED=()
+          for p in "${PATCHSET[@]}"; do
+            n="$(basename "$p")"
+            if patch -p1 --fuzz=0 --forward --dry-run --silent < "$p" >/dev/null 2>&1; then
+              patch -p1 --fuzz=0 --forward --no-backup-if-mismatch < "$p" >/dev/null
+              echo "  fuzz 0  : $n"
+            else
+              FAILED+=("$p")
+            fi
+          done
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            echo "--- ${#FAILED[@]} patch file(s) failed at fuzz 0; retrying with fuzz 2 (recorded adaptation) ---"
+            for p in "${FAILED[@]}"; do
+              n="$(basename "$p")"
+              if patch -p1 --fuzz=2 --forward --dry-run --silent < "$p" >/dev/null 2>&1; then
+                patch -p1 --fuzz=2 --forward --no-backup-if-mismatch < "$p" > "$ART/susfs-fuzz2-$n.log" 2>&1 || true
+                echo "$n" >> "$ART/susfs-fuzz2.txt"
+                echo "::warning::SUSFS hunk adaptation: $n needed fuzz 2 (log: susfs-fuzz2-$n.log)"
+                grep -E '^(Hunk|Now at)' "$ART/susfs-fuzz2-$n.log" || true
+              else
+                patch -p1 --fuzz=0 --forward --no-backup-if-mismatch < "$p" > "$ART/susfs-reject-$n.log" 2>&1 || true
+                echo "::error::SUSFS patch $n applies with neither fuzz 0 nor fuzz 2 — see susfs-reject-$n.log"
+                BAD=1
+              fi
+            done
+            [ "${BAD:-0}" -eq 0 ] || {
+              for r in $(find . -name '*.rej' | sort); do echo "--- $r"; sed -n '1,40p' "$r"; done
+              exit 1
+            }
+          fi
+          if REJ="$(find . -name '*.rej')"; [ -n "$REJ" ]; then echo "::error::reject files remain: $REJ"; exit 1; fi
+
+          # ---- 5. wiring, idempotent (the series may or may not have done it)
+          python3 - "$SRC_REL" <<'PY'
+          import sys
+          src = sys.argv[1]
+          mk = "fs/Makefile" if src == "fs" else "kernel/Makefile"
+          s = open(mk).read()
+          if "susfs.o" not in s:
+              open(mk, "w").write(s + ("" if s.endswith("\n") else "\n") + "obj-$(CONFIG_KSU_SUSFS)\t+= susfs.o\n")
+              print("wired %s (added)" % mk)
+          else:
+              print("wired %s (already present from the series)" % mk)
+          PY
+          grep -q 'susfs\.o' fs/Makefile kernel/Makefile || { echo "::error::susfs.o is not wired into any Makefile"; exit 1; }
+
+          # ---- 6. KernelSU-Next glue (defines CONFIG_KSU_SUSFS* and the supercall hooks)
+          shopt -s nullglob
+          GLUE=("$GLUEDIR"/*.patch)
+          shopt -u nullglob
+          [ "${#GLUE[@]}" -gt 0 ] || { echo "::error::glue patch directory ${GLUEDIR#$SF/} is empty"; exit 1; }
+          for p in "${GLUE[@]}"; do
+            n="$(basename "$p")"
+            if patch -d KernelSU-Next -p1 --fuzz=0 --forward --dry-run --silent < "$p" >/dev/null 2>&1; then
+              patch -d KernelSU-Next -p1 --fuzz=0 --forward --no-backup-if-mismatch < "$p" >/dev/null
+              echo "  glue fuzz 0: $n"
+            elif patch -d KernelSU-Next -p1 --fuzz=2 --forward --dry-run --silent < "$p" >/dev/null 2>&1; then
+              patch -d KernelSU-Next -p1 --fuzz=2 --forward --no-backup-if-mismatch < "$p" > "$ART/susfs-glue-fuzz2-$n.log" 2>&1 || true
+              echo "::warning::KernelSU-Next glue $n needed fuzz 2 (log: susfs-glue-fuzz2-$n.log)"
+            else
+              patch -d KernelSU-Next -p1 --fuzz=0 --forward --no-backup-if-mismatch < "$p" > "$ART/susfs-glue-reject-$n.log" 2>&1 || true
+              echo "::error::KernelSU-Next glue patch $n does not apply — see susfs-glue-reject-$n.log"; exit 1
+            fi
+          done
+
+          # ---- 7. hard evidence that the pieces are actually in place
+          grep -qE '^config KSU_SUSFS$' drivers/kernelsu/Kconfig \
+            || { echo "::error::glue patch did not add 'config KSU_SUSFS' to drivers/kernelsu/Kconfig (KernelSU-Next Kconfig)"; exit 1; }
+          grep -q 'susfs' drivers/kernelsu/Makefile \
+            || { echo "::error::KernelSU-Next kernel/Makefile does not build the SUSFS glue object"; exit 1; }
+          grep -q 'susfs_sus_mount' fs/namespace.c \
+            || { echo "::error::sus_mount hunks are not present in fs/namespace.c"; exit 1; }
+          grep -q 'susfs' fs/internal.h \
+            || { echo "::error::sus_mount declarations are not present in fs/internal.h"; exit 1; }
+          grep -qE 'ksu_' fs/namespace.c \
+            || { echo "::error::KernelSU-Next's own fs/namespace.c changes disappeared"; exit 1; }
+          [ -s include/linux/susfs.h ] && [ -s include/linux/susfs_def.h ] || { echo "::error::SUSFS headers not installed"; exit 1; }
+
+          # ---- 8. archive the audit trail
+          SUSFS_VERSION="$(sed -n 's/^#define SUSFS_VERSION \(.*\)$/\1/p' include/linux/susfs_def.h | head -1)"
+          echo "SUSFS_VERSION=$SUSFS_VERSION" >> "$GITHUB_ENV"
+          echo "SUSFS version: ${SUSFS_VERSION:-unknown}"
+          grep -E '^config KSU_SUSFS' drivers/kernelsu/Kconfig | awk '{print $2}' | sort > "$ART/susfs-symbols.txt"
+          echo "SUSFS Kconfig symbols defined by this revision:"; cat "$ART/susfs-symbols.txt"
+          grep -q '^KSU_SUSFS$' "$ART/susfs-symbols.txt" || { echo "::error::this SUSFS revision has no CONFIG_KSU_SUSFS"; exit 1; }
+          grep -qE '^KSU_SUSFS_(SUS_PATH|SUS_MOUNT|SUS_KSTAT)$' "$ART/susfs-symbols.txt" \
+            || { echo "::error::this SUSFS revision lacks the core sus_path/sus_mount/sus_kstat symbols; expected name set changed"; exit 1; }
+          {
+            echo "susfs repo : $IN_SUSFS_REPO"
+            echo "susfs commit: $SUSFS_HEAD ($(git -C "$SF" log -1 --format='%ad %s' --date=short))"
+            echo "susfs version: ${SUSFS_VERSION:-unknown}"
+            echo "core file: $SRC_REL/susfs.c"
+            echo "fuzz-2 adaptations: $(cat "$ART/susfs-fuzz2.txt" 2>/dev/null | tr '\n' ' ' || echo none)"
+            echo "namespace.c: $(grep -c 'susfs_sus_mount' fs/namespace.c) sus_mount sites, $(grep -cE 'ksu_' fs/namespace.c) ksu_ references preserved"
+          } | tee "$ART/susfs-apply.txt"
+          echo "SUSFS applied: $IN_SUSFS_REPO @ $SUSFS_HEAD (${SUSFS_VERSION:-unknown})"
+
+      - name: Apply NoMount v2.3.0-720 (upstream maxsteeel/nomount, no compat patch on 4.19)
+        if: ${{ inputs.enable_nomount }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          NM="$RUNNER_TEMP/nomount-upstream"
+          rm -rf "$NM"; mkdir -p "$NM"
+          git -C "$NM" init -q
+          git -C "$NM" fetch -q --depth=1 "$NOMOUNT_REPO" "refs/tags/$NOMOUNT_TAG"
+          got="$(git -C "$NM" rev-parse 'FETCH_HEAD^{commit}')"
+          [ "$got" = "$NOMOUNT_SHA" ] || { echo "::error::upstream tag $NOMOUNT_TAG resolves to $got, expected $NOMOUNT_SHA"; exit 1; }
+          git -C "$NM" checkout -q FETCH_HEAD
+          echo "NoMount upstream: $(git -C "$NM" log -1 --format='%h %ad %s' --date=short)"
+          have="$(ls "$NM/kernel/src" | sort | tr '\n' ' ')"
+          [ "$have" = "Kconfig Makefile nomount.c nomount.h " ] || { echo "::error::unexpected files in upstream kernel/src: $have"; exit 1; }
+          grep -qx "#define NOMOUNT_BASE_VERSION \"$NOMOUNT_PROTO\"" "$NM/kernel/src/nomount.h" \
+            || { echo "::error::upstream nomount.h is not driver protocol $NOMOUNT_PROTO"; exit 1; }
+          # plain files, no symlink (upstream's Makefile would otherwise walk up looking for a nomount .git)
+          mkdir -p fs/nomount
+          cp -f "$NM/kernel/src/Kconfig" "$NM/kernel/src/Makefile" "$NM/kernel/src/nomount.c" "$NM/kernel/src/nomount.h" fs/nomount/
+          python3 - <<'PY'
+          p = "fs/Makefile"; s = open(p).read()
+          assert "nomount" not in s, "fs/Makefile already wired for NoMount"
+          open(p, "w").write(s + ("" if s.endswith("\n") else "\n") + "obj-$(CONFIG_NOMOUNT)\t\t+= nomount/\n")
+          p = "fs/Kconfig"; lines = open(p).read().split("\n")
+          assert not any("nomount" in l for l in lines), "fs/Kconfig already wired for NoMount"
+          idx = max(i for i, l in enumerate(lines) if l.startswith("endmenu"))
+          lines.insert(idx, 'source "fs/nomount/Kconfig"')
+          open(p, "w").write("\n".join(lines))
+          PY
+          grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig || { echo "::error::fs/Kconfig does not source fs/nomount/Kconfig"; exit 1; }
+          grep -q 'nomount/' fs/Makefile || { echo "::error::fs/Makefile not updated"; exit 1; }
+          echo "NoMount applied: upstream $NOMOUNT_TAG @ $NOMOUNT_SHA ($(grep -E 'define NOMOUNT_BASE_VERSION' fs/nomount/nomount.h))"
+
+      - name: Apply Baseband-guard (upstream vc-teahouse, pinned)
+        if: ${{ inputs.enable_bbg }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          [ ! -e Baseband-guard ] && [ ! -e security/baseband-guard ] || { echo "::error::Baseband-guard already present"; exit 1; }
+          # Full clone on purpose: BBG's Makefile runs `git fetch --unshallow` when .git/shallow exists and reads origin/HEAD for its version string.
+          git clone -q "$BBG_REPO" Baseband-guard
+          git -C Baseband-guard checkout -q "$BBG_SHA"
+          [ "$(git -C Baseband-guard rev-parse HEAD)" = "$BBG_SHA" ] || { echo "::error::Baseband-guard is not at $BBG_SHA"; exit 1; }
+          for f in Kconfig Makefile baseband_guard.c baseband_guard.h blkdev_helper.c blkdev_helper.h kernel_compat.h \
+                   tracing/Makefile tracing/tracing.c tracing/tracing.h; do
+            [ -s "Baseband-guard/$f" ] || { echo "::error::Baseband-guard/$f missing"; exit 1; }
+          done
+          ln -s ../Baseband-guard security/baseband-guard
+          [ -f security/baseband-guard/Kconfig ] || { echo "::error::Baseband-guard symlink does not resolve"; exit 1; }
+          python3 - <<'PY'
+          p = "security/Makefile"; s = open(p).read()
+          assert "baseband-guard" not in s, p + " already wired for Baseband-guard"
+          open(p, "w").write(s + ("" if s.endswith("\n") else "\n") + "obj-$(CONFIG_BBG) += baseband-guard/\n")
+          p = "security/Kconfig"; lines = open(p).read().split("\n")
+          assert not any("baseband-guard" in l for l in lines), p + " already wired for Baseband-guard"
+          idx = max(i for i, l in enumerate(lines) if l.strip() == "endmenu")
+          lines.insert(idx, 'source "security/baseband-guard/Kconfig"')
+          open(p, "w").write("\n".join(lines))
+          PY
+          grep -q 'baseband-guard/' security/Makefile || { echo "::error::security/Makefile not updated"; exit 1; }
+          grep -q 'baseband-guard/Kconfig' security/Kconfig || { echo "::error::security/Kconfig not updated"; exit 1; }
+          # No SELinux patch: this tree has DEFINE_LSM + lsm_blob_sizes.lbs_cred and SELinux already uses blobs (checked in Preflight),
+          # which is the "modern LSM" path of upstream setup.sh. Configure adds baseband_guard to CONFIG_LSM (BBG's Makefile aborts otherwise).
+          echo "Baseband-guard applied: $BBG_REPO @ $BBG_SHA (BBG_BLOCK_BOOT/RECOVERY stay off)"
+
+      - name: Fetch faryx reference commit (Re:Kernel driver sources)
+        if: ${{ inputs.enable_rekernel }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          FX="$RUNNER_TEMP/faryx"
+          rm -rf "$FX"; mkdir -p "$FX"
+          git -C "$FX" init -q
+          git -C "$FX" fetch -q --depth=1 "$FARYX_REPO" "$FARYX_SHA"
+          [ "$(git -C "$FX" rev-parse FETCH_HEAD)" = "$FARYX_SHA" ] || { echo "::error::fetched faryx commit is not $FARYX_SHA"; exit 1; }
+          echo "faryx reference: $(git -C "$FX" log -1 --format='%h %an %ad %s' --date=short FETCH_HEAD)"
+
+      - name: Apply Re:Kernel (faryx driver + 4.19 binder/signal call sites)
+        if: ${{ inputs.enable_rekernel }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          cd "$KDIR"
+          mkdir -p "$ART"
+          FX="$RUNNER_TEMP/faryx"
+          [ ! -e drivers/net/rekernel ] && [ ! -e include/net/rekernel.h ] || { echo "::error::Re:Kernel already present"; exit 1; }
+          mkdir -p drivers/net/rekernel
+          for f in drivers/net/rekernel/Kconfig drivers/net/rekernel/Makefile drivers/net/rekernel/rekernel.c \
+                   drivers/net/rekernel/rekernel.h include/net/rekernel.h; do
+            git -C "$FX" show "$FARYX_SHA:$f" > "$f"
+            [ -s "$f" ] || { echo "::error::could not extract $f from $FARYX_SHA"; exit 1; }
+          done
+          python3 - <<'PY'
+          p = "drivers/net/Makefile"; s = open(p).read()
+          assert "rekernel" not in s, p + " already wired for Re:Kernel"
+          open(p, "w").write(s + ("" if s.endswith("\n") else "\n") + "obj-$(CONFIG_REKERNEL) += rekernel/\n")
+          p = "drivers/net/Kconfig"; lines = open(p).read().split("\n")
+          assert not any("rekernel" in l for l in lines), p + " already wired for Re:Kernel"
+          idx = max(i for i, l in enumerate(lines) if l.strip().startswith("endif") and "NETDEVICES" in l)
+          lines.insert(idx, 'source "drivers/net/rekernel/Kconfig"')
+          open(p, "w").write("\n".join(lines))
+          PY
+          grep -q 'rekernel/' drivers/net/Makefile || { echo "::error::drivers/net/Makefile not updated"; exit 1; }
+          grep -q 'rekernel/Kconfig' drivers/net/Kconfig || { echo "::error::drivers/net/Kconfig not updated"; exit 1; }
+          PS="$RUNNER_TEMP/aegis_rekernel_hooks.py"
+          cat > "$PS" <<'PY'
+          #!/usr/bin/env python3
+          """Aegis Mk2r4: Re:Kernel report call sites for Linux 4.19.325 (lineage-24.0_ksu).
+          Exports used (include/net/rekernel.h): rekernel_report_no_binder_rpc_code(), rekernel_report().
+          Each site is gated on cgroup_freezing(<dst>) first, so the hot path costs one branch; the driver re-checks internally.
+          Two-phase: every anchor must match exactly once before any file is written."""
+          import os, sys
+          root = sys.argv[1]
+          PLAN = []
+          def edit(path, pairs):
+              p = os.path.join(root, path); s = open(p).read()
+              if "rekernel_report" in s:
+                  sys.exit("rekernel-hooks: %s already has a Re:Kernel call site" % path)
+              for name, old, new in pairs:
+                  n = s.count(old)
+                  if n != 1:
+                      sys.exit("rekernel-hooks: %s [%s]: anchor matched %d times (want 1)" % (path, name, n))
+                  s = s.replace(old, new)
+              PLAN.append((p, s))
+          edit("drivers/android/binder.c", [
+           ("include", '#include "binder_trace.h"\n#include "dbitmap.h"\n',
+            '#include "binder_trace.h"\n#include "dbitmap.h"\n#ifdef CONFIG_REKERNEL\n#include <net/rekernel.h>\n#endif\n'),
+           ("reply",
+            "\t\ttarget_proc = target_thread->proc;\n\t\ttarget_proc->tmp_ref++;\n\t\tbinder_inner_proc_unlock(target_thread->proc);\n",
+            "\t\ttarget_proc = target_thread->proc;\n\t\ttarget_proc->tmp_ref++;\n\t\tbinder_inner_proc_unlock(target_thread->proc);\n"
+            "#ifdef CONFIG_REKERNEL\n"
+            "\t\tif (target_proc->tsk && proc->tsk && target_proc->pid != proc->pid &&\n"
+            "\t\t    cgroup_freezing(target_proc->tsk))\n"
+            "\t\t\trekernel_report_no_binder_rpc_code(REPLY, proc->pid, proc->tsk,\n"
+            "\t\t\t\ttarget_proc->pid, target_proc->tsk, false,\n"
+            "\t\t\t\t\"binder_transaction_reply\");\n"
+            "#endif\n"),
+           ("transaction", "\t\te->to_node = target_node->debug_id;\n",
+            "\t\te->to_node = target_node->debug_id;\n"
+            "#ifdef CONFIG_REKERNEL\n"
+            "\t\tif (target_proc && target_proc->tsk && proc->tsk && target_proc->pid != proc->pid &&\n"
+            "\t\t    cgroup_freezing(target_proc->tsk))\n"
+            "\t\t\trekernel_report(BINDER, TRANSACTION, proc->pid, proc->tsk,\n"
+            "\t\t\t\ttarget_proc->pid, target_proc->tsk,\n"
+            "\t\t\t\t!!(tr->flags & TF_ONE_WAY), \"binder_transaction\", tr->code);\n"
+            "#endif\n"),
+          ])
+          edit("kernel/signal.c", [
+           ("include", "#include <linux/freezer.h>\n",
+            "#include <linux/freezer.h>\n#ifdef CONFIG_REKERNEL\n#include <net/rekernel.h>\n#endif\n"),
+           ("do_send_sig_info",
+            "int do_send_sig_info(int sig, struct siginfo *info, struct task_struct *p,\n\t\t\tenum pid_type type)\n{\n\tunsigned long flags;\n\tint ret = -ESRCH;\n\n",
+            "int do_send_sig_info(int sig, struct siginfo *info, struct task_struct *p,\n\t\t\tenum pid_type type)\n{\n\tunsigned long flags;\n\tint ret = -ESRCH;\n\n"
+            "#ifdef CONFIG_REKERNEL\n"
+            "\tif ((sig == SIGKILL || sig == SIGTERM || sig == SIGABRT || sig == SIGQUIT) &&\n"
+            "\t    cgroup_freezing(p))\n"
+            "\t\trekernel_report(SIGNAL, sig, task_tgid_nr(current), current,\n"
+            "\t\t\ttask_tgid_nr(p), p, false, \"signal\", 0);\n"
+            "#endif\n\n"),
+          ])
+          for p, s in PLAN:
+              open(p, "w").write(s)
+          print("rekernel-hooks: applied binder reply + binder transaction + signal call sites")
+          PY
+          python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$PS"
+          FILES="drivers/android/binder.c kernel/signal.c"
+          B="$RUNNER_TEMP/rekernel-hooks-before"; rm -rf "$B"; mkdir -p "$B"
+          for f in $FILES; do mkdir -p "$B/$(dirname "$f")"; cp -p "$f" "$B/$f"; done
+          python3 -I "$PS" "$KDIR"
+          : > "$ART/aegis-rekernel-hooks.patch"
+          for f in $FILES; do diff -u --label "a/$f" --label "b/$f" "$B/$f" "$f" >> "$ART/aegis-rekernel-hooks.patch" || true; done
+          cnt() { grep -cF -- "$2" "$1" || true; }
+          eq()  { local n; n="$(cnt "$1" "$2")"; [ "$n" -eq "$3" ] || { echo "::error::$1: '$2' occurs $n times, expected $3"; exit 1; }; }
+          eq drivers/android/binder.c 'rekernel_report_no_binder_rpc_code(REPLY' 1
+          eq drivers/android/binder.c 'rekernel_report(BINDER, TRANSACTION' 1
+          eq kernel/signal.c 'rekernel_report(SIGNAL' 1
+          grep -q '^extern void rekernel_report(' include/net/rekernel.h || { echo "::error::include/net/rekernel.h lacks rekernel_report()"; exit 1; }
+          grep -q '^extern void rekernel_report_no_binder_rpc_code(' include/net/rekernel.h || { echo "::error::include/net/rekernel.h lacks rekernel_report_no_binder_rpc_code()"; exit 1; }
+          echo "Re:Kernel applied: driver from faryx@$FARYX_SHA + $(wc -l < "$ART/aegis-rekernel-hooks.patch") patch lines (audit: aegis-rekernel-hooks.patch)"
+
+      - name: Configure (base defconfig + fragments, brand, non-interactive) and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          cat > "$RUNNER_TEMP/make-args.sh" <<'EOF'
+          MAKE_ARGS=(O=out ARCH=arm64 SUBARCH=arm64
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CC=clang LLVM=1 CLANG_TRIPLE=aarch64-linux-gnu-
+            # empty-but-set LOCALVERSION stops scripts/setlocalversion appending '+' (LOCALVERSION_AUTO is off and HEAD is not an annotated tag)
+            LOCALVERSION=
+            HOSTCC="gcc -fcommon" HOSTCXX=g++)
+          EOF
+          # shellcheck disable=SC1091
+          source "$RUNNER_TEMP/make-args.sh"
+          rm -rf out
+          # The Kconfig merge: base defconfig, then the Sony fragments (same mechanism as `make defconfig sony/yoshino.config ...`).
+          # shellcheck disable=SC2086
+          make "${MAKE_ARGS[@]}" "$IN_BASE_DEFCONFIG" $IN_CONFIG_FRAGMENTS </dev/null
+          echo "defconfig command: make O=out ARCH=arm64 $IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS"
+          # Appended DTB: the 4.19 arch Makefile builds Image.gz-dtb when this is set (all *.dtb under out/ are appended; checked below).
+          ./scripts/config --file out/.config -e BUILD_ARM64_APPENDED_DTB_IMAGE -e IMG_GZ_DTB \
+            --set-str BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES "$DTS_REL"
+          if [ "$ENABLE_KSUN" != "true" ]; then
+            ./scripts/config --file out/.config -d KSU
+          else
+            # Kprobes hook mode is the branch's own choice (sony/yoshino.config). Keep it; never fall back to manual hooks (the tree has none).
+            ./scripts/config --file out/.config -e KPROBES -e KRETPROBES -e KSU -d KSU_MANUAL_HOOK -e KSU_KPROBES_HOOK -d KSU_SYSCALL_TABLE_HOOK
+            if [ "$ENABLE_KSU_DEBUG" = "true" ]; then
+              ./scripts/config --file out/.config -e KSU_DEBUG --set-val LOG_BUF_SHIFT 22
+              echo "::warning::KSU_DEBUG build: diagnostic use only."
+            else
+              ./scripts/config --file out/.config -d KSU_DEBUG
+            fi
+          fi
+          # SUSFS: symbols are defined by the patched KernelSU-Next Kconfig (CONFIG_KSU_SUSFS*), so they can only be set with KSU on.
+          if [ "$ENABLE_SUSFS" = "true" ] && [ "$ENABLE_KSUN" = "true" ]; then
+            for s in KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT \
+                     KSU_SUSFS_SUS_MAPS KSU_SUSFS_SUS_PROC KSU_SUSFS_SUS_PGRP KSU_SUSFS_OPEN_REDIRECT \
+                     KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS; do
+              ./scripts/config --file out/.config -e "$s"
+            done
+            if grep -qx 'CONFIG_OVERLAY_FS=y' out/.config; then
+              ./scripts/config --file out/.config -e KSU_SUSFS_SUS_OVERLAYFS
+            else
+              echo "::notice::OVERLAY_FS is not y in the resolved config: CONFIG_KSU_SUSFS_SUS_OVERLAYFS left off"
+            fi
+            if [ "$ENABLE_SUSFS_SUS_SU" = "true" ]; then
+              grep -qx 'CONFIG_SECCOMP=y' out/.config || { echo "::error::enable_susfs_sus_su=true needs CONFIG_SECCOMP=y in the resolved config"; exit 1; }
+              ./scripts/config --file out/.config -e KSU_SUSFS_SUS_SU
+            fi
+            ./scripts/config --file out/.config -d KSU_SUSFS_SUS_KSTAT_STATICALLY
+            ./scripts/config --file out/.config -d KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+          fi
+          if [ "$ENABLE_NOMOUNT" = "true" ]; then ./scripts/config --file out/.config -e NOMOUNT; fi
+          if [ "$ENABLE_BBG" = "true" ]; then
+            # BBG boot/recovery blocking stays off: BBG_BLOCK_BOOT would make flashing the AnyKernel3 zip from Android fail.
+            # BBG's Makefile aborts unless baseband_guard is in CONFIG_LSM (DEFINE_LSM path).
+            LSMV="$(sed -n 's/^CONFIG_LSM="\(.*\)"$/\1/p' out/.config)"
+            [ -n "$LSMV" ] || { echo "::error::CONFIG_LSM is empty/absent in the resolved config"; exit 1; }
+            case ",$LSMV," in *,baseband_guard,*) ;; *) LSMV="$LSMV,baseband_guard" ;; esac
+            ./scripts/config --file out/.config -e BBG -d BBG_BLOCK_BOOT -d BBG_BLOCK_RECOVERY --set-str LSM "$LSMV"
+          fi
+          if [ "$ENABLE_REKERNEL" = "true" ]; then ./scripts/config --file out/.config -e REKERNEL -d REKERNEL_DEBUG; fi
+          ./scripts/config --file out/.config --set-str LOCALVERSION "$BRAND" -d LOCALVERSION_AUTO
+          case "$LTO_MODE" in
+            tree) ;;
+            thin) ./scripts/config --file out/.config -e LTO_CLANG -e THINLTO ;;
+            none) ./scripts/config --file out/.config -d THINLTO -d CFI_CLANG -d LTO_CLANG -e LTO_NONE ;;
+          esac
+          make "${MAKE_ARGS[@]}" olddefconfig </dev/null
+          cp out/.config "$RUNNER_TEMP/config.pass1"
+          make "${MAKE_ARGS[@]}" olddefconfig </dev/null
+          cmp -s out/.config "$RUNNER_TEMP/config.pass1" || { echo "::error::config not stable across olddefconfig passes"; diff "$RUNNER_TEMP/config.pass1" out/.config | head -40; exit 1; }
+          make "${MAKE_ARGS[@]}" syncconfig </dev/null
+          if EMPTY="$(grep -nE '^CONFIG_[A-Za-z0-9_]+=$' out/.config)"; [ -n "$EMPTY" ]; then
+            echo "::error::empty config values (would prompt): $(echo "$EMPTY" | tr '\n' ' ')"; exit 1
+          fi
+          must() { grep -qxF -- "$1" out/.config || { echo "::error::missing in resolved .config: $1"; exit 1; }; }
+          mustnot() { if grep -qxE -- "$1" out/.config; then echo "::error::unexpected in resolved .config: $1"; exit 1; fi; }
+          must CONFIG_ARCH_MSM8998=y
+          must CONFIG_ARCH_SONY_YOSHINO=y
+          must CONFIG_MACH_SONY_POPLAR=y
+          must CONFIG_SECURITY_SELINUX=y
+          must CONFIG_KPROBES=y
+          must CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE=y
+          must "CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES=\"$DTS_REL\""
+          must "CONFIG_LOCALVERSION=\"$BRAND\""
+          mustnot 'CONFIG_LOCALVERSION_AUTO=y'
+          mustnot '.*JustinLin099.*'
+          case "$LTO_MODE" in
+            thin) must CONFIG_LTO_CLANG=y; must CONFIG_THINLTO=y ;;
+            none) mustnot 'CONFIG_LTO_CLANG=y'; mustnot 'CONFIG_CFI_CLANG=y' ;;
+          esac
+          if [ "$ENABLE_KSUN" = "true" ]; then
+            must CONFIG_KSU=y
+            must CONFIG_KSU_KPROBES_HOOK=y
+            must CONFIG_KRETPROBES=y
+            mustnot 'CONFIG_KSU_MANUAL_HOOK=y'
+            mustnot 'CONFIG_KSU_SYSCALL_TABLE_HOOK=y'
+            if [ "$ENABLE_KSU_DEBUG" = "true" ]; then must CONFIG_KSU_DEBUG=y; must CONFIG_LOG_BUF_SHIFT=22; else mustnot 'CONFIG_KSU_DEBUG=[ym]'; fi
+          else
+            mustnot 'CONFIG_KSU=[ym]'
+          fi
+          # SUSFS survival gate: these are the symbols the applied revision defines. A silent drop here (olddefconfig,
+          # merge_config, a renamed symbol, an unmet dependency) is exactly the failure mode this workflow must not hide.
+          if [ "$ENABLE_SUSFS" = "true" ] && [ "$ENABLE_KSUN" = "true" ]; then
+            SMISS=0
+            for s in KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT \
+                     KSU_SUSFS_SUS_MAPS KSU_SUSFS_SUS_PROC KSU_SUSFS_SUS_PGRP KSU_SUSFS_OPEN_REDIRECT; do
+              grep -qxF "CONFIG_$s=y" out/.config || {
+                echo "::error::SUSFS symbol CONFIG_$s did not survive configuration regeneration"
+                echo "::error::symbols this SUSFS revision defines: $(tr '\n' ' ' < "$ART/susfs-symbols.txt")"
+                SMISS=1
+              }
+            done
+            [ "$SMISS" -eq 0 ] || exit 1
+            mustnot 'CONFIG_KSU_SUSFS_SUS_SU=y'
+            if [ "$ENABLE_SUSFS_SUS_SU" = "true" ]; then must CONFIG_KSU_SUSFS_SUS_SU=y; fi
+          else
+            mustnot 'CONFIG_KSU_SUSFS=[ym]'
+          fi
+          if [ "$ENABLE_NOMOUNT" = "true" ]; then must CONFIG_NOMOUNT=y; else mustnot 'CONFIG_NOMOUNT=[ym]'; fi
+          if [ "$ENABLE_BBG" = "true" ]; then
+            must CONFIG_BBG=y
+            mustnot 'CONFIG_BBG_BLOCK_(BOOT|RECOVERY)=y'
+            grep -qE '^CONFIG_LSM=".*baseband_guard.*"$' out/.config || { echo "::error::baseband_guard missing from CONFIG_LSM"; exit 1; }
+          else
+            mustnot 'CONFIG_BBG=[ym]'
+          fi
+          if [ "$ENABLE_REKERNEL" = "true" ]; then
+            must CONFIG_REKERNEL=y
+            mustnot 'CONFIG_REKERNEL_DEBUG=y'
+            must CONFIG_CGROUP_FREEZER=y
+          else
+            mustnot 'CONFIG_REKERNEL=[ym]'
+          fi
+          grep -E '^(# )?CONFIG_(KPROBES|KPROBE_EVENTS|KRETPROBES|KSU|KSU_SUSFS|NOMOUNT|BBG|REKERNEL|LSM|LTO_CLANG|THINLTO|CFI_CLANG|CGROUP_FREEZER|MACH_SONY_|BUILD_ARM64_APPENDED|LOCALVERSION)[A-Z_]*[= ]' out/.config
+          if ! grep -qx 'CONFIG_LTO_CLANG=y' out/.config; then
+            echo "::warning::CONFIG_LTO_CLANG did not resolve to y (sony/yoshino.config asks for it); the selected clang/lld may not satisfy CC_IS_CLANG && LD_IS_LLD"
+          fi
+
+      - name: Verify toolchain resolution (compiler, linker, GNU cross tools)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$ART/toolchain-resolution.txt"
+          : > "$OUT"
+          say() { printf '%s\n' "$*" | tee -a "$OUT"; }
+          say "requested toolchain : $IN_TOOLCHAIN   root: $CLANG_ROOT"
+          CLANG_PATH="$(command -v clang || true)"
+          [ -n "$CLANG_PATH" ] || { echo "::error::clang not found on PATH"; exit 1; }
+          case "$CLANG_PATH" in
+            "$TC"/*) ;;
+            *) echo "::error::clang resolves to $CLANG_PATH, expected a path under $TC"; exit 1 ;;
+          esac
+          say "clang               : $CLANG_PATH -> $(readlink -f "$CLANG_PATH")"
+          "$CLANG_PATH" --version | tee -a "$OUT"
+          if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ]; then
+            "$CLANG_PATH" --version | head -n1 | grep -qF "clang version $CLANG22_VERSION" \
+              || { echo "::error::selected clang is not $CLANG22_VERSION"; exit 1; }
+            say "clang version gate  : $CLANG22_VERSION OK"
+          fi
+          say "resource dir        : $("$CLANG_PATH" --print-resource-dir)"
+          for tgt in aarch64-linux-gnu arm-linux-gnueabi; do
+            printf 'int f(void){return 0;}\n' | "$CLANG_PATH" --target="$tgt" -x c -c -o "$RUNNER_TEMP/tc-smoke.o" - \
+              || { echo "::error::clang cannot compile for $tgt"; exit 1; }
+            say "smoke compile       : $tgt OK"
+          done
+          rm -f "$RUNNER_TEMP/tc-smoke.o"
+          for t in ld.lld llvm-ar llvm-nm llvm-objcopy llvm-objdump llvm-strip; do
+            p="$(command -v "$t" || true)"
+            say "$(printf '%-34s : %s' "$t" "${p:-not found (informational)}")"
+          done
+          command -v ld.lld >/dev/null || echo "::warning::ld.lld not on PATH: LLVM=1 + CONFIG_LTO_CLANG need it"
+          for t in aarch64-linux-gnu-gcc aarch64-linux-gnu-ld aarch64-linux-gnu-as aarch64-linux-gnu-ar aarch64-linux-gnu-nm \
+                   aarch64-linux-gnu-objcopy aarch64-linux-gnu-objdump aarch64-linux-gnu-strip arm-linux-gnueabi-as; do
+            p="$(command -v "$t" || true)"
+            [ -n "$p" ] || { echo "::error::$t not found (CROSS_COMPILE / CROSS_COMPILE_ARM32 need it)"; exit 1; }
+            say "$(printf '%-34s : %s' "$t" "$p")"
+          done
+          say "HOSTCC              : $(command -v gcc)  ($(gcc --version | sed -n '1p'))"
+
+      - name: Prepare build host (disk, swap) for the LTO link
+        shell: bash
+        run: |
+          set -uo pipefail
+          # The monolithic (full) LTO link of vmlinux.o is the memory peak; the Mk2r4 run 47457804602 died there (exit 143, runner shutdown signal).
+          echo "before: $(nproc) CPUs"; free -m; df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL 2>/dev/null || true
+          sudo swapoff -a 2>/dev/null || true
+          sudo rm -f /mnt/swapfile /swapfile
+          AVAIL_G="$(df --output=avail -BG / | tail -1 | tr -dc '0-9')"
+          SWAP_G=$(( AVAIL_G > 40 ? 16 : (AVAIL_G > 28 ? 8 : 0) ))
+          if [ "$SWAP_G" -gt 0 ]; then
+            sudo fallocate -l "${SWAP_G}G" /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile >/dev/null && sudo swapon /swapfile \
+              || echo "::warning::could not create ${SWAP_G}G swap"
+          else
+            echo "::warning::only ${AVAIL_G}G free on / after cleanup; no swap added"
+          fi
+          echo "after:"; free -m; df -h / || true
+
+      - name: Build Image.gz-dtb (poplar DTB only)
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd "$KDIR"
+          # shellcheck disable=SC1091
+          source "$RUNNER_TEMP/make-args.sh"
+          : > "$ART/build.log"
+          jobs="$(nproc)"
+          # Live memory telemetry in the step log (survives a killed runner, unlike artifacts).
+          ( while sleep 30; do echo "[mem] $(date -u +%T) $(free -m | awk '/^Mem:/{printf "used=%sM avail=%sM ",$3,$7} /^Swap:/{printf "swap_used=%sM",$3}') top: $(ps -eo rss=,comm= --sort=-rss | head -1 | awk '{printf "%dM %s",$1/1024,$2}')"; done ) &
+          SAMPLER=$!
+          {
+            echo "=== clang: $(clang --version | head -1)"
+            echo "=== make kernelversion: $(make "${MAKE_ARGS[@]}" -s kernelversion)"
+            # flask.h is generated under security/selinux and included by drivers/kernelsu and Baseband-guard.
+            # On this tree it only exists after `prepare`, so run both before the parallel build.
+            make -j"$jobs" "${MAKE_ARGS[@]}" prepare &&
+            make -j"$jobs" "${MAKE_ARGS[@]}" security/selinux/ &&
+            # KernelSU-Next preinit: Kbuild enables the runner only if $(objtree)/usr/include/linux/unistd.h exists (CONFIG_HEADERS_INSTALL on GKI).
+            if [ "$ENABLE_KSUN" = "true" ] && [ "$ENABLE_KSU_PREINIT" = "true" ]; then
+              make -j"$jobs" "${MAKE_ARGS[@]}" headers_install && [ -f out/usr/include/linux/unistd.h ]
+            fi &&
+            make -j"$jobs" "${MAKE_ARGS[@]}" Image.gz-dtb
+          } 2>&1 | tee -a "$ART/build.log"
+          rc="${PIPESTATUS[0]}"
+          kill "$SAMPLER" 2>/dev/null || true
+          [ "$rc" -eq 0 ] || { echo "::error::kernel build failed (exit $rc); see build.log in the artifacts"; exit "$rc"; }
+
+      - name: Verify outputs, brand, config and linked features; collect artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$KDIR"
+          B=out/arch/arm64/boot
+          mapfile -t ALL_DTB < <(find -L "$B/dts" -name '*.dtb' | sort)
+          echo "all dtbs : ${ALL_DTB[*]:-none}"
+          [ "${#ALL_DTB[@]}" -eq 1 ] || { echo "::error::Image.gz-dtb would append ${#ALL_DTB[@]} DTBs, expected exactly 1"; exit 1; }
+          [ "$(basename "${ALL_DTB[0]}")" = "$DTB_NAME" ] || { echo "::error::unexpected DTB ${ALL_DTB[0]} (expected $DTB_NAME)"; exit 1; }
+          if [ ! -s "$B/Image.gz" ] || [ ! -s "$B/Image.gz-dtb" ]; then
+            echo "::error::Image.gz / Image.gz-dtb missing"; exit 1
+          fi
+          gz="$(stat -c%s "$B/Image.gz")"; dtb="$(stat -c%s "${ALL_DTB[0]}")"; tot="$(stat -c%s "$B/Image.gz-dtb")"
+          [ "$tot" -eq $((gz + dtb)) ] || { echo "::error::Image.gz-dtb size $tot != Image.gz $gz + dtb $dtb"; exit 1; }
+          head -c "$gz" "$B/Image.gz-dtb" | cmp - "$B/Image.gz" || { echo "::error::Image.gz-dtb does not start with Image.gz"; exit 1; }
+          tail -c "$dtb" "$B/Image.gz-dtb" | cmp - "${ALL_DTB[0]}" || { echo "::error::Image.gz-dtb does not end with the DTB"; exit 1; }
+          # Brand
+          KREL="$(cat out/include/config/kernel.release)"
+          echo "kernel.release: $KREL"
+          case "$KREL" in *"$BRAND") ;; *) echo "::error::kernel.release '$KREL' does not end with brand '$BRAND'"; exit 1 ;; esac
+          case "$KREL" in *JustinLin099*) echo "::error::JustinLin099 still present in kernel.release"; exit 1 ;; esac
+          # vmlinux holds two 'Linux version' strings: the /proc/version format ("Linux version %s (%s) ...") comes first, the expanded
+          # linux_banner ("Linux version 4.19.325-... (user@host) (clang ...) #1 SMP ...") second. Match the expanded one (digit after the space).
+          strings -n 8 out/vmlinux 2>/dev/null | grep -m1 -E '^Linux version [0-9]+\.[0-9]+' > "$ART/linux_version.txt" || true
+          [ -s "$ART/linux_version.txt" ] || { echo "::error::no 'Linux version' string found in vmlinux"; exit 1; }
+          cat "$ART/linux_version.txt"
+          grep -qF -- "$KREL" "$ART/linux_version.txt" || { echo "::error::vmlinux version string lacks '$KREL'"; exit 1; }
+          grep -qF -- "#$KBUILD_BUILD_VERSION " "$ART/linux_version.txt" || { echo "::error::version string lacks '#$KBUILD_BUILD_VERSION'"; exit 1; }
+          grep -qF -- "$KBUILD_BUILD_TIMESTAMP" "$ART/linux_version.txt" || { echo "::error::version string lacks timestamp '$KBUILD_BUILD_TIMESTAMP'"; exit 1; }
+          # Toolchain actually used
+          CC_LINE="$(grep -m1 'LINUX_COMPILER' out/include/generated/compile.h 2>/dev/null || true)"
+          if [ -z "$CC_LINE" ]; then
+            echo "::warning::LINUX_COMPILER not found in out/include/generated/compile.h"
+          else
+            echo "$CC_LINE" | tee "$ART/linux_compiler.txt"
+            case "$CC_LINE" in *[Cc]lang*) ;; *) echo "::error::kernel was not built with clang: $CC_LINE"; exit 1 ;; esac
+          fi
+          {
+            echo "tools invoked by the build (first word of each cmd_ line; count tool):"
+            find out -name '.*.cmd' -not -path 'out/scripts/*' -exec awk 'FNR==1 && $2==":=" {print $3}' {} + | sort | uniq -c | sort -rn | sed -n '1,25p'
+          } | tee "$ART/tools-invoked.txt" || true
+          # Re-assert the final resolved config after the build (a build can re-run silentoldconfig).
+          cfgv() { sed -n "s/^CONFIG_$1=\(.*\)$/\1/p" out/.config | head -1; }
+          need() { [ "$(cfgv "$1")" = "y" ] || { echo "::error::CONFIG_$1 is not y in the final out/.config"; exit 1; }; }
+          need KPROBES
+          if [ "$ENABLE_KSUN" = "true" ];    then need KSU; need KSU_KPROBES_HOOK; fi
+          if [ "$ENABLE_SUSFS" = "true" ];   then need KSU_SUSFS; need KSU_SUSFS_SUS_MOUNT; need KSU_SUSFS_SUS_PATH; fi
+          if [ "$ENABLE_NOMOUNT" = "true" ]; then need NOMOUNT; fi
+          if [ "$ENABLE_BBG" = "true" ];     then need BBG; fi
+          if [ "$ENABLE_REKERNEL" = "true" ];then need REKERNEL; fi
+          {
+            echo "CONFIG_KPROBES=$(cfgv KPROBES)"
+            echo "CONFIG_KPROBE_EVENTS=$(cfgv KPROBE_EVENTS)"
+            echo "CONFIG_KRETPROBES=$(cfgv KRETPROBES)"
+            echo "CONFIG_KSU=$(cfgv KSU)"
+            echo "CONFIG_KSU_KPROBES_HOOK=$(cfgv KSU_KPROBES_HOOK)"
+            echo "CONFIG_KSU_SUSFS=$(cfgv KSU_SUSFS)"
+            echo "CONFIG_KSU_SUSFS_SUS_PATH=$(cfgv KSU_SUSFS_SUS_PATH)"
+            echo "CONFIG_KSU_SUSFS_SUS_MOUNT=$(cfgv KSU_SUSFS_SUS_MOUNT)"
+            echo "CONFIG_KSU_SUSFS_SUS_KSTAT=$(cfgv KSU_SUSFS_SUS_KSTAT)"
+            echo "CONFIG_KSU_SUSFS_SUS_MAPS=$(cfgv KSU_SUSFS_SUS_MAPS)"
+            echo "CONFIG_KSU_SUSFS_SUS_PROC=$(cfgv KSU_SUSFS_SUS_PROC)"
+            echo "CONFIG_KSU_SUSFS_SUS_PGRP=$(cfgv KSU_SUSFS_SUS_PGRP)"
+            echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=$(cfgv KSU_SUSFS_OPEN_REDIRECT)"
+            echo "CONFIG_KSU_SUSFS_SUS_SU=$(cfgv KSU_SUSFS_SUS_SU)"
+            echo "CONFIG_NOMOUNT=$(cfgv NOMOUNT)"
+            echo "CONFIG_BBG=$(cfgv BBG)"
+            echo "CONFIG_REKERNEL=$(cfgv REKERNEL)"
+            echo "CONFIG_LSM=$(cfgv LSM)"
+            echo "CONFIG_LTO_CLANG=$(cfgv LTO_CLANG)"
+            echo "CONFIG_THINLTO=$(cfgv THINLTO)"
+            echo "CONFIG_CFI_CLANG=$(cfgv CFI_CLANG)"
+          } > "$ART/final-config-values.txt"
+          cat "$ART/final-config-values.txt"
+          # Compile + link evidence per feature (object exists, symbol linked). Static __init symbols may be renamed by LTO: warn only.
+          ROWS="$ART/integration-coverage.tsv"; : > "$ROWS"
+          obj()  { [ -f "$2" ] && echo yes || echo no; }
+          sym_hard() { grep -qE " [TtDdBb] ($1)(\.[A-Za-z0-9_.]+)?\$" out/System.map && echo yes || echo no; }
+          row() { printf '%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" | tee -a "$ROWS"; if [ "$2" != "yes" ] || [ "$3" != "yes" ]; then FAIL=1; fi; }
+          FAIL=0
+          if [ "$ENABLE_KSUN" = "true" ]; then
+            row KernelSU-Next "$(obj x out/drivers/kernelsu/core/init.o)" "$(sym_hard 'kernelsu_init|ksu_[a-z_]+')" "hook=Kprobes"
+            grep -qE ' [Tt] ksu_' out/System.map || echo "::warning::no ksu_* symbols in System.map"
+          fi
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            SUSFS_OBJ="out/fs/susfs.o"
+            [ -f "$SUSFS_OBJ" ] || SUSFS_OBJ="out/kernel/susfs.o"
+            row SUSFS "$(obj x "$SUSFS_OBJ")" "$(sym_hard 'susfs_[a-z_]+')" "sus_mount+sus_path+sus_kstat+open_redirect @ ${SUSFS_VERSION:-unknown}"
+          fi
+          if [ "$ENABLE_NOMOUNT" = "true" ]; then
+            row NoMount "$(obj x out/fs/nomount/nomount.o)" "$(sym_hard 'nomount_[a-z_]+')" "static __init symbols may be LTO-renamed"
+          fi
+          if [ "$ENABLE_BBG" = "true" ]; then
+            row Baseband-guard "$(obj x out/security/baseband-guard/baseband_guard.o)" "$(sym_hard 'bbg_[a-z_]+|bb_[a-z_]+')" "LSM via DEFINE_LSM"
+          fi
+          if [ "$ENABLE_REKERNEL" = "true" ]; then
+            row Re:Kernel "$(obj x out/drivers/net/rekernel/rekernel.o)" "$(sym_hard 'rekernel_report')" "binder+signal call sites"
+          fi
+          if [ "$FAIL" -ne 0 ]; then echo "::error::integration coverage gate failed (see table above: feature, compiled, linked, note)"; exit 1; fi
+          if [ "$ENABLE_REKERNEL" = "true" ]; then
+            grep -qE ' [Tt] rekernel_report_no_binder_rpc_code(\.[A-Za-z0-9_.]+)?$' out/System.map || { echo "::error::rekernel_report_no_binder_rpc_code not linked"; exit 1; }
+          fi
+          # SUSFS must be linked, not merely compiled, and its call sites must be in the namespace/signal/fs paths.
+          if [ "$ENABLE_SUSFS" = "true" ]; then
+            grep -qE ' [Tt] susfs_sus_mount(\.[A-Za-z0-9_.]+)?$' out/System.map || { echo "::error::susfs_sus_mount not linked into vmlinux"; exit 1; }
+            grep -qE ' [Tt] susfs_sus_path(\.[A-Za-z0-9_.]+)?$' out/System.map || { echo "::error::susfs_sus_path not linked into vmlinux"; exit 1; }
+            strings -n 6 out/vmlinux | grep -qi 'susfs' || echo "::warning::no 'susfs' string in vmlinux (logging may be compiled out)"
+            grep -q 'susfs_sus_mount' fs/namespace.c || { echo "::error::sus_mount call sites vanished from fs/namespace.c"; exit 1; }
+            echo "SUSFS linked: $(grep -cE ' [Tt] susfs_' out/System.map) susfs_* symbols"
+          fi
+          if [ "$ENABLE_KSUN" = "true" ]; then
+            if [ "$ENABLE_KSU_PREINIT" = "true" ]; then
+              grep -q 'preinit enabled' "$ART/build.log" || { echo "::error::enable_ksu_preinit=true but Kbuild did not enable preinit (see build.log)"; exit 1; }
+              R=out/drivers/kernelsu/preinit/runner.elf
+              [ -s "$R" ] || { echo "::error::$R missing"; exit 1; }
+              readelf -h "$R" | grep -q 'AArch64' || { echo "::error::$R is not an AArch64 ELF"; readelf -h "$R" | head -12; exit 1; }
+              echo "KernelSU-Next preinit runner: $(stat -c%s "$R") bytes, $(readelf -h "$R" | sed -n 's/^ *Type: *//p')"
+            elif grep -q 'preinit disabled' "$ART/build.log"; then
+              echo "::notice::KernelSU-Next preinit disabled by input (enable_ksu_preinit=false)"
+            fi
+          fi
+          {
+            echo "kernel version: $KREL (base $KERNEL_BASE_VERSION)"
+            echo "toolchain: $TC_USED $("$CLANG_ROOT/bin/clang" --version | head -n1)"
+            echo "defconfig: $IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS"
+            echo "dtb: $DTB_NAME"
+            echo "ksun=$ENABLE_KSUN susfs=$ENABLE_SUSFS nomount=$ENABLE_NOMOUNT bbg=$ENABLE_BBG rekernel=$ENABLE_REKERNEL"
+            echo "kernel head: $KERNEL_SHA"
+            echo "ksun: $KSUN_HEAD ($KSUN_DESCRIBE)  hook mode: Kprobes (in-tree choice)"
+            if [ "$ENABLE_SUSFS" = "true" ]; then
+              echo "susfs: $IN_SUSFS_REPO @ $SUSFS_HEAD version ${SUSFS_VERSION:-unknown}; fuzz-2 adaptations: $(cat "$ART/susfs-fuzz2.txt" 2>/dev/null | tr '\n' ' ' || echo none)"
+              echo "susfs symbols enabled: KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_MAPS KSU_SUSFS_SUS_PROC KSU_SUSFS_SUS_PGRP KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS (no plain CONFIG_SUSFS exists in this integration)"
+              echo "susfs sus_su: $ENABLE_SUSFS_SUS_SU"
+            fi
+            if [ "$ENABLE_NOMOUNT" = "true" ]; then echo "nomount: $NOMOUNT_TAG @ $NOMOUNT_SHA ($(grep -E 'define NOMOUNT_BASE_VERSION' fs/nomount/nomount.h)); needs the matching NoMount $NOMOUNT_TAG metamodule"; fi
+            if [ "$ENABLE_BBG" = "true" ]; then echo "bbg: $BBG_REPO @ $BBG_SHA (BBG_BLOCK_BOOT/RECOVERY off)"; fi
+            if [ "$ENABLE_REKERNEL" = "true" ]; then echo "rekernel: driver faryx@$FARYX_SHA + 4.19 call sites (aegis-rekernel-hooks.patch)"; fi
+          } > "$ART/features.txt"
+          cat "$ART/features.txt"
+          cp "$B/Image.gz" "$B/Image.gz-dtb" "$ART/"
+          cp "${ALL_DTB[0]}" "$ART/"
+          cp out/.config "$ART/resolved.config"
+          git -C "$KDIR" submodule status KernelSU-Next > "$ART/ksun_submodule.txt" || true
+          git -C "$KDIR/KernelSU-Next" diff --stat > "$ART/ksun-susfs-glue.diffstat" 2>/dev/null || true
+          git -C "$KDIR/KernelSU-Next" diff > "$ART/ksun-susfs-glue.patch" 2>/dev/null || true
+          echo "$KERNEL_SHA" > "$ART/kernel_head_sha.txt"
+
+      - name: Package AnyKernel3 ZIP (final product)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          B="$KDIR/out/arch/arm64/boot"
+          KREL="$(cat "$KDIR/out/include/config/kernel.release")"
+          AKSRC="$RUNNER_TEMP/ak3-src"; STAGE="$RUNNER_TEMP/ak3-stage"
+          rm -rf "$AKSRC" "$STAGE"; mkdir -p "$STAGE" "$DIST"
+          git clone --depth=1 --branch "$IN_AK3_REF" "$AK3_REPO" "$AKSRC"
+          echo "AnyKernel3 $IN_AK3_REF @ $(git -C "$AKSRC" rev-parse HEAD)" | tee "$ART/anykernel3-commit.txt"
+          for f in META-INF tools modules patch ramdisk LICENSE; do
+            [ -e "$AKSRC/$f" ] || { echo "::error::AnyKernel3 upstream lacks '$f'"; exit 1; }
+            cp -a "$AKSRC/$f" "$STAGE/"
+          done
+          [ -f "$STAGE/tools/ak3-core.sh" ] || { echo "::error::tools/ak3-core.sh missing"; exit 1; }
+          [ -f "$STAGE/META-INF/com/google/android/update-binary" ] || { echo "::error::update-binary missing"; exit 1; }
+          cp "$B/Image.gz-dtb" "$STAGE/Image.gz-dtb"
+          KSU_LABEL="no root"
+          if [ "$ENABLE_KSUN" = "true" ]; then KSU_LABEL="KernelSU-Next"; fi
+          if [ "$ENABLE_SUSFS" = "true" ]; then KSU_LABEL="${KSU_LABEL} + SUSFS"; fi
+          if [ "$ENABLE_NOMOUNT" = "true" ]; then KSU_LABEL="${KSU_LABEL} + NoMount ${NOMOUNT_TAG}"; fi
+          if [ "$ENABLE_BBG" = "true" ]; then KSU_LABEL="${KSU_LABEL} + Baseband-guard"; fi
+          if [ "$ENABLE_REKERNEL" = "true" ]; then KSU_LABEL="${KSU_LABEL} + Re:Kernel"; fi
+          cat > "$STAGE/anykernel.sh" <<AK3SH
+          ### AnyKernel3 script — Project Aegis ${RELEASE} (poplar / SOV36, ${DTB_NAME})
+          properties() { '
+          kernel.string=Project Aegis ${RELEASE} ${KREL} (${KSU_LABEL}) for poplar
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=poplar_kddi
+          device.name2=SOV36
+          device.name3=poplar
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+          ### AnyKernel install
+          BLOCK=boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+          # import functions/variables and setup patching - see for reference (DO NOT REMOVE)
+          . tools/ak3-core.sh;
+          # boot install: kernel swap only, ramdisk is repacked untouched
+          dump_boot;
+          write_boot;
+          AK3SH
+          sh -n "$STAGE/anykernel.sh" || { echo "::error::generated anykernel.sh has a syntax error"; exit 1; }
+          FEAT=""
+          if [ "$ENABLE_KSUN" != "true" ]; then FEAT="${FEAT}-noksu"; fi
+          if [ "$ENABLE_SUSFS" = "true" ]; then FEAT="${FEAT}-susfs"; fi
+          if [ "$ENABLE_NOMOUNT" = "true" ]; then FEAT="${FEAT}-nomount${NOMOUNT_TAG}"; fi
+          if [ "$ENABLE_BBG" = "true" ]; then FEAT="${FEAT}-bbg"; fi
+          if [ "$ENABLE_REKERNEL" = "true" ]; then FEAT="${FEAT}-rekernel"; fi
+          if [ "$ENABLE_KSU_DEBUG" = "true" ]; then FEAT="${FEAT}-ksudebug"; fi
+          ZIPNAME="Aegis-${RELEASE}-poplar${BRAND}${FEAT}-AnyKernel3.zip"
+          ZIP="$DIST/$ZIPNAME"
+          rm -f "$ZIP"
+          ( cd "$STAGE" && zip -r9 -X "$ZIP" . )
+          unzip -tq "$ZIP"
+          LIST="$(unzip -Z1 "$ZIP")"
+          for m in anykernel.sh Image.gz-dtb META-INF/com/google/android/update-binary \
+                   META-INF/com/google/android/updater-script tools/ak3-core.sh; do
+            printf '%s\n' "$LIST" | grep -qxF "$m" || { echo "::error::ZIP lacks $m"; exit 1; }
+          done
+          unzip -p "$ZIP" Image.gz-dtb | cmp - "$B/Image.gz-dtb" || { echo "::error::packed Image.gz-dtb differs from build output"; exit 1; }
+          if printf '%s\n' "$LIST" | grep -qE '(^|/)(Image|dtb)$'; then echo "::error::stray Image/dtb in ZIP"; exit 1; fi
+          ( cd "$DIST" && sha256sum "$ZIPNAME" ) | tee "$ART/zip.sha256"
+          ( cd "$ART" && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\n' | sort | xargs sha256sum > "$RUNNER_TEMP/SHA256SUMS" )
+          mv "$RUNNER_TEMP/SHA256SUMS" "$ART/SHA256SUMS"
+          cat "$ART/SHA256SUMS"
+          {
+            echo "ZIP_PATH=$ZIP"
+            echo "ZIP_NAME=$ZIPNAME"
+          } >> "$GITHUB_ENV"
+          unzip -l "$ZIP"
+
+      - name: Collect OOM / host evidence on failure
+        if: ${{ failure() || cancelled() }}
+        shell: bash
+        run: |
+          mkdir -p "$ART"
+          { echo "--- free"; free -m; echo "--- df"; df -h / /mnt 2>/dev/null; echo "--- kernel log (OOM)"; sudo dmesg 2>/dev/null | grep -iE 'out of memory|oom-kill|killed process' | tail -20; echo "--- rejects"; find "$KDIR" -name '*.rej' 2>/dev/null | head -20; echo "--- tail build.log"; tail -n 30 "$ART/build.log" 2>/dev/null; } | tee "$ART/failure-evidence.txt" || true
+
+      - name: Summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo "### Project Aegis ${RELEASE} — yoshino/poplar kernel build"
+            echo "- branch: \`$BRANCH\`  head: \`${KERNEL_SHA:-n/a}\`  kernel: \`${KERNEL_BASE_VERSION:-n/a}\`  brand: \`${BRAND:-n/a}\`"
+            echo "- build: \`#${KBUILD_BUILD_VERSION:-n/a}\`  \`${KBUILD_BUILD_TIMESTAMP:-n/a}\`"
+            echo "- toolchain: \`${TC_USED:-n/a}\` (requested \`$IN_TOOLCHAIN\`): $([ -x "${CLANG_ROOT:-/nonexistent}/bin/clang" ] && "$CLANG_ROOT/bin/clang" --version | head -n1 || echo n/a)"
+            echo "- defconfig: \`$IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS\`  dtb: \`$DTB_NAME\`  lto_mode: \`$LTO_MODE\`"
+            echo "- KernelSU-Next: \`${KSUN_HEAD:-n/a}\` (\`${KSUN_DESCRIBE:-n/a}\`), hook mode Kprobes (the branch's own choice), preinit runner: \`$ENABLE_KSU_PREINIT\`"
+            echo "- SUSFS: \`$IN_SUSFS_REPO\` @ \`${SUSFS_HEAD:-n/a}\` version \`${SUSFS_VERSION:-n/a}\` (enabled: $ENABLE_SUSFS, sus_su: $ENABLE_SUSFS_SUS_SU)"
+            if [ -f "$ART/susfs-fuzz2.txt" ]; then echo "  - hunk adaptations (fuzz 2): \`$(tr '\n' ' ' < "$ART/susfs-fuzz2.txt")\`"; fi
+            if [ -f "$ART/susfs-symbols.txt" ]; then echo "  - symbols this SUSFS revision defines: \`$(tr '\n' ' ' < "$ART/susfs-symbols.txt")\`"; fi
+            if [ -f "$ART/susfs-conflict-audit.txt" ]; then echo "  - overlap audit:"; echo '```'; cat "$ART/susfs-conflict-audit.txt"; echo '```'; fi
+            echo "- NoMount: \`$NOMOUNT_TAG\` @ \`$NOMOUNT_SHA\` (enabled: $ENABLE_NOMOUNT)"
+            echo "- Baseband-guard: \`$BBG_REPO\` @ \`$BBG_SHA\` (enabled: $ENABLE_BBG)"
+            echo "- Re:Kernel: driver \`faryx@$FARYX_SHA\` + 4.19 binder/signal call sites (enabled: $ENABLE_REKERNEL)"
+            if [ -f "$ART/final-config-values.txt" ]; then echo '- final config:'; echo '```'; cat "$ART/final-config-values.txt"; echo '```'; fi
+            if [ -f "$ART/integration-coverage.tsv" ]; then echo '- integration coverage (feature / compiled / linked / note):'; echo '```'; cat "$ART/integration-coverage.tsv"; echo '```'; fi
+            echo "- symbol-name note: this integration uses the \`CONFIG_KSU_SUSFS*\` prefix; a plain \`CONFIG_SUSFS\` does not exist here."
+            echo "- caveats: compile/link level only; not boot-, flash- or root-tested. NoMount needs the matching NoMount $NOMOUNT_TAG metamodule; Re:Kernel needs a userspace daemon speaking the faryx driver's netlink protocol; BBG boot/recovery blocking is off; SUSFS needs a matching susfsd userspace daemon."
+            echo "- final product: \`${ZIP_NAME:-not produced}\` (AnyKernel3; structure-verified, not flash-tested here)"
+            echo "- not produced (neither by Mk2r3): boot.img, recovery.img, dtbo.img"
+            if [ -f "$ART/zip.sha256" ]; then echo '```'; cat "$ART/zip.sha256"; echo '```'; fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload AnyKernel3 ZIP
+        if: ${{ success() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-mk2r4-poplar-run${{ github.run_number }}-zip
+          path: ${{ env.ZIP_PATH }}
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload build artifacts and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aegis-mk2r4-poplar-run${{ github.run_number }}-build
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
