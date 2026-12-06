@@ -1151,25 +1151,25 @@ jobs:
           static void susfs_on_post_fs_data(void)
           {
           \tstruct path path;
-          #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+          #if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) && defined(DATA_ADB_UMOUNT_FOR_ZYGOTE_SYSTEM_PROCESS)
           \tif (!kern_path(DATA_ADB_UMOUNT_FOR_ZYGOTE_SYSTEM_PROCESS, 0, &path)) {
           \t\tsusfs_is_umount_for_zygote_system_process_enabled = true;
           \t\tpath_put(&path);
           \t}
           #endif
-          #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT
+          #if defined(CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT) && defined(DATA_ADB_NO_AUTO_ADD_SUS_BIND_MOUNT)
           \tif (!kern_path(DATA_ADB_NO_AUTO_ADD_SUS_BIND_MOUNT, 0, &path)) {
           \t\tsusfs_is_auto_add_sus_bind_mount_enabled = false;
           \t\tpath_put(&path);
           \t}
           #endif
-          #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT
+          #if defined(CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT) && defined(DATA_ADB_NO_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT)
           \tif (!kern_path(DATA_ADB_NO_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT, 0, &path)) {
           \t\tsusfs_is_auto_add_sus_ksu_default_mount_enabled = false;
           \t\tpath_put(&path);
           \t}
           #endif
-          #ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT
+          #if defined(CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT) && defined(DATA_ADB_NO_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT)
           \tif (!kern_path(DATA_ADB_NO_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT, 0, &path)) {
           \t\tsusfs_is_auto_add_try_umount_for_bind_mount_enabled = false;
           \t\tpath_put(&path);
