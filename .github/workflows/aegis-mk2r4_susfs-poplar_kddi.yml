@@ -28,7 +28,7 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), h0353914-
 # gitlab.com/simonpunk/susfs4ksu `kernel-4.19` (v1.5.3), pinned by SHA. Its layout is kernel_patches/{fs,include/linux,KernelSU}/ + 50_add_susfs_in_kernel-4.19.patch.
 #   * kernel series: fuzz 0 only. Six hunks do not apply to this tree and are ported by an anchored script (audit: aegis-susfs-port.patch).
 #   * KernelSU glue: upstream's targets official KernelSU and does NOT apply to KernelSU-Next legacy e5f5ec99; a ported glue for
-#     KernelSU-Next legacy (Kprobes mode) is embedded in step 6 (or can be overridden via SUSFS_GLUE_URL + SUSFS_GLUE_SHA256).
+#     KernelSU-Next legacy (Kprobes mode) is generated from verified anchors in step 6 (or overridden via SUSFS_GLUE_URL + SUSFS_GLUE_SHA256).
 #
 # CLANG 22 RESOLUTION: a pinned clang revision can 404 (it did: clang-r596125 is not in refs/heads/main). The clang22
 # arm therefore resolves in three steps — CLANG22_URL override, then the pinned CLANG22_REV (main + mirror-goog-main-llvm-toolchain-source),
@@ -166,7 +166,7 @@ on:
       build_date:
         description: "Build timestamp, date(1) style e.g. 'Wed Oct 28 12:00:00 UTC 2026', or 'Now'. Empty = fixed default (reproducible)."
         required: false
-        default: 'Thu Dec 3 20:56:26 CST 2026'
+        default: 'Mon Nov 16 10:36:49 PST 2026'
         type: string
       ak3_ref:
         description: "AnyKernel3 upstream branch or tag (osm0sis/AnyKernel3). Resolved commit is logged. Default master is mutable."
@@ -220,7 +220,7 @@ jobs:
       SUSFS_REF: kernel-4.19
       SUSFS_SHA: 2019ababed15bf6b971076922a50510962b9d3ca
       # Upstream's KernelSU glue patch targets the official KernelSU layout and does NOT apply to KernelSU-Next legacy e5f5ec99.
-      # When empty, step 6 uses the embedded KernelSU-Next legacy glue patch; an external override can be supplied here (both fields mandatory).
+      # When empty, step 6 generates and applies the ported KernelSU-Next legacy glue patch; an external override can be supplied here (both fields mandatory).
       SUSFS_GLUE_URL: ''
       SUSFS_GLUE_SHA256: ''
       # Pinned feature set of SUSFS v1.5.3 (kernel-4.19): every REQUIRED symbol must be defined by the glued Kconfig; every ENABLE symbol is forced =y
@@ -1299,7 +1299,6 @@ jobs:
               return 0;
           }""")
 
-
           for rel, new_s in FILES.items():
               old_lines = open(os.path.join(root, rel), "r", encoding="utf-8").read().splitlines(True)
               new_lines = new_s.splitlines(True)
@@ -1308,7 +1307,6 @@ jobs:
           PY
             GLUE="$SF/ksun-legacy-susfs.patch"
           fi
-
           [ -s "$GLUE" ] || { echo "::error::glue patch ${GLUE#$SF/} missing"; exit 1; }
           GN="$(basename "$GLUE")"
           echo "glue: ${GLUE#$SF/} -> KernelSU-Next @ $KSUN_HEAD"
