@@ -493,14 +493,25 @@ jobs:
             || { echo "::error::KernelSU-Next/kernel/supercall/supercall.h lacks ksu_install_fd()"; exit 1; }
           # SUSFS v2.3.0's selinuxfs.c/hooks.c hunks call KernelSU-Next's selinux_hide internals. They are defined in the
           # .c (never declared in the .h) and must be non-static, otherwise the link fails with "undefined symbol my_setprocattr".
+          # SUSFS v2.3.0's hooks.c/selinuxfs.c hunks call KernelSU-Next's selinux_hide internals (ksu_selinux_hide_running,
+          # my_setprocattr, my_write_context, my_write_access). They are defined in the .c, never declared in the .h, and this
+          # KernelSU-Next revision moved SELinux hiding to ksu_selinux_hide_handle_second_stage()/fake_status, so the four
+          # names are generally GONE here. The SUSFS step therefore reverts both SELinux files to pristine instead of guessing
+          # four symbol bodies. Probed only to document which variant is in play.
           SHC=KernelSU-Next/kernel/feature/selinux_hide.c
           [ -f "$SHC" ] || { echo "::error::$SHC missing"; exit 1; }
+          SELHIDE_MISSING=""
           for sym in ksu_selinux_hide_running my_setprocattr my_write_context my_write_access; do
-            grep -qE "(^|[^A-Za-z0-9_])${sym}([^A-Za-z0-9_]|$)" "$SHC" \
-              || { echo "::error::$SHC does not define $sym (security/selinux/{hooks,selinuxfs}.c reference it)"; exit 1; }
-            if grep -qE "^static[^(]*[^A-Za-z0-9_]${sym}[^A-Za-z0-9_]" "$SHC"; then
-              echo "::error::$sym is static in $SHC; security/selinux/{hooks,selinuxfs}.c need it exported"; exit 1
-            fi
+            if ! grep -qE "(^|[^A-Za-z0-9_])${sym}([^A-Za-z0-9_]|$)" "$SHC"; then SELHIDE_MISSING="$SELHIDE_MISSING $sym"; fi
+          done
+          if [ -z "$SELHIDE_MISSING" ]; then
+            echo "selinux_hide internals all present; hooks.c/selinuxfs.c are still reverted (one code path only)"
+          else
+            echo "selinux_hide internals absent in this revision:$SELHIDE_MISSING"
+            echo "-> SELinux setprocattr/status routing from the SUSFS series is dropped; SELinux-hide is inactive, every other SUSFS feature is unaffected"
+          fi
+          echo "SELHIDE_MISSING=$SELHIDE_MISSING" >> "$GITHUB_ENV"
+
           done
           echo "checked selinux_hide internals: ksu_selinux_hide_running my_setprocattr my_write_context my_write_access (all non-static)"
           # --- conflict audit: files SUSFS's sus_mount/sus_path and KernelSU-Next both touch. Recorded, not fatal:
@@ -854,9 +865,10 @@ jobs:
           set -e
           grep -E 'FAILED|out of [0-9]+ hunk' "$ART/susfs-kernel-patch-fuzz0.log" || true
           REJ_NOW="$(find . -name '*.rej' -not -path './KernelSU-Next/*' | sed 's#^\./##; s#\.rej$##' | sort -u | tr '\n' ' ')"
-          # Files whose v2.3.0 hunks are written against CONFIG_KSU_MANUAL_HOOK / ReSukiSU and are re-anchored here.
-          # security/selinux/hooks.c is NOT here: its hunk normally applies by itself and is completed in step 4b instead.
-          VETTED="drivers/input/input.c fs/Makefile fs/exec.c fs/open.c fs/read_write.c fs/stat.c kernel/reboot.c "
+            # Files whose v2.3.0 hunks are written against CONFIG_KSU_MANUAL_HOOK / ReSukiSU and are re-anchored here.
+          # The two SELinux files are tolerated here and then reverted wholesale in 4b (their hunks only carry the
+          # selinux_hide routing, whose symbols this KernelSU-Next revision no longer exports).
+          VETTED="drivers/input/input.c fs/Makefile fs/exec.c fs/open.c fs/read_write.c fs/stat.c kernel/reboot.c security/selinux/hooks.c security/selinux/selinuxfs.c "
           dump_rej() { for r in $(find . -name '*.rej' | sort); do echo "--- $r"; sed -n '1,60p' "$r"; done; }
           UNVETTED=""
           for r in $REJ_NOW; do
@@ -1104,69 +1116,28 @@ jobs:
           echo "SUSFS_VERSION=$SUSFS_VERSION" >> "$GITHUB_ENV"
           echo "SUSFS core installed: fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h (version $SUSFS_VERSION)"
 
-          # ---- 4b. security/selinux/hooks.c: the series normally applies this itself. Add whichever of the two pieces is
-          # missing (extern+wrapper, LSM_HOOK_INIT swap) so a partially-applied or rejected hunk still ends up correct.
-          H=security/selinux/hooks.c
-          if ! grep -q 'my_setprocattr' "$H"; then
-            python3 - <<'PY'
-          import sys
-          p = "security/selinux/hooks.c"
-          s = open(p).read()
-          anchor = "static int selinux_setprocattr(const char *name, void *value, size_t size)\n"
-          if s.count(anchor) != 1:
-              sys.exit("hooks.c: selinux_setprocattr definition anchor matched %d times" % s.count(anchor))
-          s = s.replace(anchor,
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "extern bool ksu_selinux_hide_running __read_mostly;\n"
-              "extern int my_setprocattr(const char *name, void *value, size_t size);\n"
-              "#endif // CONFIG_KSU_SUSFS\n\n" + anchor)
-          open(p, "w").write(s)
-          print("hooks.c: externs added")
-          PY
+          # ---- 4b. security/selinux/{hooks,selinuxfs}.c: reverted to pristine.
+          # Both files carry only the selinux_hide routing (setprocattr wrapper, status/write hooks). This KernelSU-Next
+          # revision no longer exports the symbols that routing calls, and re-deriving four symbol bodies blind is worse than
+          # dropping the sub-feature. The tree is a git checkout, so the revert is exact rather than approximate.
+          for f in security/selinux/hooks.c security/selinux/selinuxfs.c; do
+            git checkout -- "$f"
+            rm -f "$f.rej"
+          done
+          git diff --stat -- security/selinux/hooks.c security/selinux/selinuxfs.c | tee "$ART/susfs-selinux-reverted.txt" || true
+          [ -z "$(git diff --name-only -- security/selinux/hooks.c security/selinux/selinuxfs.c)" ] \
+            || { echo "::error::security/selinux files are not pristine after revert"; git diff --stat -- security/selinux/hooks.c security/selinux/selinuxfs.c; exit 1; }
+          # Nothing may still reference the four symbols we decided not to provide.
+          LEFTOVER="$(grep -rlnE 'my_setprocattr|my_write_context|my_write_access|ksu_selinux_hide_running' \
+                        --include='*.c' --include='*.h' fs include kernel mm block security 2>/dev/null || true)"
+          if [ -n "$LEFTOVER" ]; then
+            echo "::error::these files still reference the dropped selinux_hide symbols:"; echo "$LEFTOVER"
+            echo "::error::either add weak fallbacks or extend the revert list"
+            exit 1
           fi
-          if ! grep -q 'static int handle_selinux_setprocattr' "$H"; then
-            python3 - <<'PY'
-          import sys
-          p = "security/selinux/hooks.c"
-          s = open(p).read()
-          anchor = "static struct security_hook_list selinux_hooks[] __lsm_ro_after_init = {\n"
-          if s.count(anchor) != 1:
-              sys.exit("hooks.c: selinux_hooks[] anchor matched %d times" % s.count(anchor))
-          s = s.replace(anchor,
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "static int handle_selinux_setprocattr(const char *name, void *value, size_t size)\n"
-              "{\n"
-              "\tif (likely(!strcmp(name, \"current\") &&\n"
-              "\t\t   current_uid().val >= 10000 &&\n"
-              "\t\t   ksu_selinux_hide_running))\n"
-              "\t\treturn my_setprocattr(name, value, size);\n"
-              "\treturn selinux_setprocattr(name, value, size);\n"
-              "}\n"
-              "#endif // CONFIG_KSU_SUSFS\n\n" + anchor)
-          open(p, "w").write(s)
-          print("hooks.c: setprocattr wrapper added")
-          PY
-          fi
-          if ! grep -q 'LSM_HOOK_INIT(setprocattr, handle_selinux_setprocattr),' "$H"; then
-            python3 - <<'PY'
-          import sys
-          p = "security/selinux/hooks.c"
-          s = open(p).read()
-          old = "\tLSM_HOOK_INIT(setprocattr, selinux_setprocattr),\n"
-          if s.count(old) != 1:
-              sys.exit("hooks.c: LSM_HOOK_INIT(setprocattr) anchor matched %d times" % s.count(old))
-          s = s.replace(old,
-              "#ifdef CONFIG_KSU_SUSFS\n"
-              "\tLSM_HOOK_INIT(setprocattr, handle_selinux_setprocattr),\n"
-              "#else\n" + old + "#endif // CONFIG_KSU_SUSFS\n")
-          open(p, "w").write(s)
-          print("hooks.c: setprocattr hook swapped")
-          PY
-          fi
-          grep -q 'LSM_HOOK_INIT(setprocattr, handle_selinux_setprocattr),' "$H" \
-            || { echo "::error::$H still routes setprocattr to selinux_setprocattr"; exit 1; }
-          grep -q 'my_setprocattr(name, value, size)' "$H" \
-            || { echo "::error::$H setprocattr wrapper does not call my_setprocattr"; exit 1; }
+          grep -q 'LSM_HOOK_INIT(setprocattr, selinux_setprocattr),' security/selinux/hooks.c \
+            || { echo "::error::hooks.c setprocattr hook is not stock after revert"; exit 1; }
+          echo "security/selinux/{hooks,selinuxfs}.c reverted to pristine (SELinux-hide sub-feature inactive)"
           if REJ="$(find . -name '*.rej')"; [ -n "$REJ" ]; then echo "::error::reject files remain after 4b: $REJ"; exit 1; fi
 
           # ---- 5. build wiring (the series' fs/Makefile hunk may not match this tree), idempotent
@@ -2448,7 +2419,8 @@ jobs:
             echo "- defconfig: \`$IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS\`  dtb: \`$DTB_NAME\`  lto_mode: \`$LTO_MODE\`"
             echo "- KernelSU-Next: \`${KSUN_HEAD:-n/a}\` (\`${KSUN_DESCRIBE:-n/a}\`), hook mode Kprobes (the branch's own choice), preinit runner: \`$ENABLE_KSU_PREINIT\`"
             echo "- SUSFS: \`$SUSFS_REPO\` @ \`${SUSFS_HEAD:-n/a}\` version \`${SUSFS_VERSION:-n/a}\` (enabled: $ENABLE_SUSFS, sus_su: $ENABLE_SUSFS_SUS_SU)"
-            if [ -f "$ART/aegis-susfs-port.patch" ]; then echo "  - re-anchored hunks (audit \`aegis-susfs-port.patch\`, $(grep -c '^@@' "$ART/aegis-susfs-port.patch") hunks): exec.c, open.c, stat.c, reboot.c, read_write.c, input.c; selinux/hooks.c completed separately"; fi
+            if [ -f "$ART/aegis-susfs-port.patch" ]; then echo "  - re-anchored hunks (audit \`aegis-susfs-port.patch\`, $(grep -c '^@@' "$ART/aegis-susfs-port.patch") hunks): exec.c, open.c, stat.c, reboot.c, read_write.c, input.c"; fi
+            echo "  - security/selinux/{hooks,selinuxfs}.c reverted to pristine: SELinux-hide (setprocattr/status context spoofing) is INACTIVE on this revision. Missing symbols:\`${SELHIDE_MISSING:- none}\`. All other SUSFS features are active."            
             if [ -f "$ART/susfs-symbols.txt" ]; then echo "  - symbols this integration defines: \`$(tr '\n' ' ' < "$ART/susfs-symbols.txt")\`"; fi
             if [ -f "$ART/susfs-conflict-audit.txt" ]; then echo "  - overlap audit:"; echo '```'; cat "$ART/susfs-conflict-audit.txt"; echo '```'; fi
             echo "- NoMount: \`$NOMOUNT_TAG\` @ \`$NOMOUNT_SHA\` (enabled: $ENABLE_NOMOUNT)"
