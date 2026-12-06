@@ -21,18 +21,19 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), h0353914-
 #   * its `sus_mount` hunks touch fs/namespace.c + fs/internal.h, which KernelSU-Next already edits for CONFIG_KSU, and
 #   * its series may touch fs/Makefile + fs/Kconfig, which the NoMount step appends to.
 # Applying SUSFS onto the branch's own context (and the others after it) keeps every hunk anchored to what the patch was
-# written against. Hunk policy is explicit: --fuzz=0 everywhere, and a hard failure with the .rej dumped if it does not
-# apply cleanly. SUSFS is never silently dropped.
+# written against. Hunk policy is explicit: --fuzz=0 everywhere, one --fuzz=2 retry recorded as an adaptation, and a hard
+# failure with the .rej dumped if neither lands. SUSFS is never silently dropped.
 #
 # SUSFS SOURCE FIX (this revision): github.com/faryx/susfs4ksu is not publicly resolvable (git asks for credentials), so SUSFS now comes from
 # gitlab.com/simonpunk/susfs4ksu `kernel-4.19` (v1.5.3), pinned by SHA. Its layout is kernel_patches/{fs,include/linux,KernelSU}/ + 50_add_susfs_in_kernel-4.19.patch.
 #   * kernel series: fuzz 0 only. Six hunks do not apply to this tree and are ported by an anchored script (audit: aegis-susfs-port.patch).
-#   * KernelSU glue: upstream's targets official KernelSU and does NOT apply to KernelSU-Next legacy e5f5ec99; a ported glue for
-#     KernelSU-Next legacy (Kprobes mode) is generated from verified anchors in step 6 (or overridden via SUSFS_GLUE_URL + SUSFS_GLUE_SHA256).
+#   * KernelSU glue: upstream's targets official KernelSU and does NOT apply to KernelSU-Next legacy e5f5ec99. A ported glue for the legacy
+#     core/hook/selinux/supercall layout (Kprobes mode) is generated in step 6 from anchors that each match exactly once, pinned by
+#     SUSFS_GLUE_GEN_SHA256, checked with `git apply --check`, applied at --fuzz=0, and audited for .rej/.orig files.
 #
 # CLANG 22 RESOLUTION: a pinned clang revision can 404 (it did: clang-r596125 is not in refs/heads/main). The clang22
-# arm therefore resolves in three steps — CLANG22_URL override, then the pinned CLANG22_REV (main + mirror-goog-main-llvm-toolchain-source),
-# then discovery over the real clang-r* directories in the repo listing — and accepts an archive only after its binary reports the expected version.
+# arm therefore resolves in three steps — CLANG22_URL override, then the pinned CLANG22_REV (main + mirror-goog-main-llvm-toolchain-source), then discovery over the real
+# clang-r* directories in the repo listing — and accepts an archive only after its binary reports the expected version.
 # The resolved revision is logged, stored beside the toolchain (so a cache hit stays coherent) and flagged for pinning.
 # An explicit clang22_sha256 makes a mismatch fatal instead of falling through.
 #
@@ -166,7 +167,7 @@ on:
       build_date:
         description: "Build timestamp, date(1) style e.g. 'Wed Oct 28 12:00:00 UTC 2026', or 'Now'. Empty = fixed default (reproducible)."
         required: false
-        default: 'Thu Dec 3 20:56:26 CST 2026'
+        default: 'Mon Nov 16 10:36:49 PST 2026'
         type: string
       ak3_ref:
         description: "AnyKernel3 upstream branch or tag (osm0sis/AnyKernel3). Resolved commit is logged. Default master is mutable."
@@ -220,9 +221,11 @@ jobs:
       SUSFS_REF: kernel-4.19
       SUSFS_SHA: 2019ababed15bf6b971076922a50510962b9d3ca
       # Upstream's KernelSU glue patch targets the official KernelSU layout and does NOT apply to KernelSU-Next legacy e5f5ec99.
-      # When empty, step 6 generates and applies the ported KernelSU-Next legacy glue patch; an external override can be supplied here (both fields mandatory).
+      # When SUSFS_GLUE_URL is empty, step 6 generates the ported KernelSU-Next legacy glue (core/, hook/, selinux/, supercall/ layout) and requires its
+      # SHA256 to equal SUSFS_GLUE_GEN_SHA256. An external glue can be supplied instead (URL + SHA256 both mandatory).
       SUSFS_GLUE_URL: ''
       SUSFS_GLUE_SHA256: ''
+      SUSFS_GLUE_GEN_SHA256: 5aa12e1f1aacfafbc58e10ce0a16814a5d946abf8707f72b3ca7279076c1ae0e
       # Pinned feature set of SUSFS v1.5.3 (kernel-4.19): every REQUIRED symbol must be defined by the glued Kconfig; every ENABLE symbol is forced =y
       # and must survive olddefconfig. Not in this revision: SUS_MAPS, SUS_PROC, SUS_PGRP, SUS_SU. HAS_MAGIC_MOUNT is left at its Kconfig default.
       SUSFS_SYMBOLS_REQUIRED: 'KSU_SUSFS KSU_SUSFS_HAS_MAGIC_MOUNT KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_OVERLAYFS KSU_SUSFS_TRY_UMOUNT KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT'
@@ -308,6 +311,7 @@ jobs:
           fi
           [[ "$SUSFS_SYMBOLS_REQUIRED" =~ ^[A-Z0-9_\ ]+$ ]] || { echo "::error::bad SUSFS_SYMBOLS_REQUIRED"; exit 1; }
           [[ "$SUSFS_SYMBOLS_ENABLE" =~ ^[A-Z0-9_\ ]+$ ]] || { echo "::error::bad SUSFS_SYMBOLS_ENABLE"; exit 1; }
+          [[ "$SUSFS_GLUE_GEN_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::SUSFS_GLUE_GEN_SHA256 must be 64 lowercase hex"; exit 1; }
           if [ -n "$SUSFS_GLUE_URL" ]; then
             [[ "$SUSFS_GLUE_URL" =~ ^https://[A-Za-z0-9._~:/@%?=\&+-]+$ ]] || { echo "::error::SUSFS_GLUE_URL must be an https URL"; exit 1; }
             [[ "$SUSFS_GLUE_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::SUSFS_GLUE_SHA256 (64 lowercase hex) is required with SUSFS_GLUE_URL"; exit 1; }
@@ -322,9 +326,9 @@ jobs:
           [[ "$CLANG22_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::bad CLANG22_VERSION '$CLANG22_VERSION'"; exit 1; }
           if [ "$IN_TOOLCHAIN" = "clang-22.0.2-r596125" ]; then
             if [ -n "$IN_CLANG22_SHA256" ] && [ -z "$CLANG22_URL" ]; then
-              echo "::notice::clang22_sha256 pins one archive; it is validated against $CLANG_ARCHIVE/clang-$CLANG22_REV.tar.gz and a mismatch is fatal"
+              echo "::notice::clang22_sha256 pins one archive; it is validated against $CLANG_ARCHIVE/$CLANG22_REV.tar.gz and a mismatch is fatal"
             fi
-            echo "::notice::clang 22 resolution order: CLANG22_URL -> CLANG22_REV ($CLANG22_REV) -> discovery over refs/heads/main and mirror-goog-main-llvm-toolchain-source (max $CLANG22_MAX_ATTEMPTS), each gated on 'clang version $CLANG22_VERSION'"
+            echo "::notice::clang 22 resolution order: CLANG22_URL -> CLANG22_REV ($CLANG22_REV) -> discovery over refs/heads/main (max $CLANG22_MAX_ATTEMPTS), each gated on 'clang version $CLANG22_VERSION'"
           fi
           echo "inputs OK"
 
@@ -559,13 +563,15 @@ jobs:
               REV="$CLANG_REV"
               CLANG_ROOT="$TC/aosp/clang-$REV"
               if [ "$CACHED" != "true" ] || [ ! -x "$CLANG_ROOT/bin/clang" ]; then
-                mkdir -p "$CLANG_ROOT"
-                if ! curl -fsSL "$CLANG_ARCHIVE/clang-$REV.tar.gz" | tar -xzf - -C "$CLANG_ROOT"; then
-                  echo "::warning::archive fetch failed for clang-$REV; falling back to a shallow clone"
-                  rm -rf "$CLANG_ROOT" "$TC/aospg"
-                  git clone -q --depth=1 -b "$CLANG_REF" "$CLANG_REPO" "$TC/aospg"
-                  CLANG_ROOT="$TC/aospg/clang-$REV"
-                fi
+                rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
+                AOSP_MIRROR_ARCHIVE="$CLANG_REPO/+archive/refs/heads/mirror-goog-main-llvm-toolchain-source"
+                ok=0
+                for base in "$CLANG_ARCHIVE" "$AOSP_MIRROR_ARCHIVE"; do
+                  echo "try: $base/clang-$REV.tar.gz"
+                  if curl -fsSL --retry 2 "$base/clang-$REV.tar.gz" | tar -xzf - -C "$CLANG_ROOT" && [ -x "$CLANG_ROOT/bin/clang" ]; then ok=1; break; fi
+                  rm -rf "$CLANG_ROOT"; mkdir -p "$CLANG_ROOT"
+                done
+                [ "$ok" = 1 ] || { echo "::error::clang-$REV not available from refs/heads/main or mirror-goog-main-llvm-toolchain-source"; exit 1; }
               fi
               [ -x "$CLANG_ROOT/bin/clang" ] || { echo "::error::clang not found at $CLANG_ROOT"; exit 1; }
               ;;
@@ -759,6 +765,7 @@ jobs:
           # ---- 3. layout of simonpunk/susfs4ksu non-GKI branches: kernel_patches/{fs,include/linux,KernelSU}/ + 50_add_susfs_in_kernel-<ver>.patch
           KP="$SF/kernel_patches"
           KPATCH="$KP/50_add_susfs_in_kernel-4.19.patch"
+          GLUE="$KP/KernelSU/10_enable_susfs_for_ksu.patch"
           for f in fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h 50_add_susfs_in_kernel-4.19.patch; do
             [ -s "$KP/$f" ] || { echo "::error::kernel_patches/$f missing in $SUSFS_REPO@$SUSFS_HEAD; layout found:"; cat "$ART/susfs-layout.txt" >&2; exit 1; }
           done
@@ -872,7 +879,9 @@ jobs:
           PY
           grep -q 'susfs\.o' fs/Makefile || { echo "::error::susfs.o is not wired into fs/Makefile"; exit 1; }
 
-          # ---- 6. KernelSU-Next glue (defines CONFIG_KSU_SUSFS*, susfs_is_current_*_domain and the supercall/setuid hooks)
+          # ---- 6. KernelSU-Next legacy glue (verified against e5f5ec99: every anchor matches exactly once; the generated patch is pinned by SHA256)
+          # Provides: CONFIG_KSU_SUSFS* Kconfig menu, susfs_init(), susfs_is_current_{ksu,zygote,init}_domain() + SIDs (selinux/),
+          # zygote unmount sepolicy rule, SUSFS supercall dispatch (reboot hook, SUSFS_MAGIC), setuid/try_umount hooks, post-fs-data/boot-completed state.
           if [ -n "$SUSFS_GLUE_URL" ]; then
             echo "+ curl -fsSL $SUSFS_GLUE_URL (override; sha256 $SUSFS_GLUE_SHA256)"
             curl -fsSL --retry 2 --connect-timeout 20 "$SUSFS_GLUE_URL" -o "$SF/glue-override.patch"
@@ -880,9 +889,9 @@ jobs:
             GLUE="$SF/glue-override.patch"
           else
             python3 - <<'PY' > "$SF/ksun-legacy-susfs.patch"
-          import difflib, os
+          import difflib, os, sys
 
-          root = "KernelSU-Next"
+          root = sys.argv[1] if len(sys.argv) > 1 else "KernelSU-Next"
           FILES = {}
 
           def edit(rel, name, old, new):
@@ -1334,28 +1343,37 @@ jobs:
               print("".join(diff), end="")
           PY
             GLUE="$SF/ksun-legacy-susfs.patch"
+            GOT="$(sha256sum "$GLUE" | cut -d' ' -f1)"
+            [ "$GOT" = "$SUSFS_GLUE_GEN_SHA256" ] \
+              || { echo "::error::generated glue sha256 $GOT != pinned SUSFS_GLUE_GEN_SHA256 $SUSFS_GLUE_GEN_SHA256 (KernelSU-Next content or the generator changed)"; exit 1; }
           fi
-          [ -s "$GLUE" ] || { echo "::error::glue patch ${GLUE#$SF/} missing"; exit 1; }
+          [ -s "$GLUE" ] || { echo "::error::glue patch ${GLUE#$SF/} missing or empty"; exit 1; }
           GN="$(basename "$GLUE")"
+          cp "$GLUE" "$ART/$GN"; sha256sum "$GLUE" | tee "$ART/susfs-glue.sha256"
           echo "glue: ${GLUE#$SF/} -> KernelSU-Next @ $KSUN_HEAD"
+          echo "+ git -C KernelSU-Next apply --check $GN"
+          git -C KernelSU-Next apply --check "$GLUE" > "$ART/susfs-glue-gitapply-$GN.log" 2>&1 \
+            || { cat "$ART/susfs-glue-gitapply-$GN.log" >&2; echo "::error::git apply --check failed for $GN against KernelSU-Next $KSUN_HEAD"; exit 1; }
           echo "+ patch -d KernelSU-Next -p1 --fuzz=0 --forward --batch --dry-run < $GN"
           if patch -d KernelSU-Next -p1 --fuzz=0 --forward --batch --dry-run < "$GLUE" > "$ART/susfs-glue-dryrun0-$GN.log" 2>&1; then
             patch -d KernelSU-Next -p1 --fuzz=0 --forward --no-backup-if-mismatch --batch < "$GLUE" > "$ART/susfs-glue-apply-$GN.log" 2>&1
-            echo "  glue fuzz 0: $GN"
+            echo "  glue applied at fuzz 0: $GN"
           else
             sed -n '1,60p' "$ART/susfs-glue-dryrun0-$GN.log" >&2
             echo "::error::SUSFS glue $GN does not apply cleanly to KernelSU-Next $KSUN_HEAD at --fuzz=0 (see susfs-glue-dryrun0-$GN.log)."
             exit 1
           fi
-          if REJ="$(find KernelSU-Next -name '*.rej')"; [ -n "$REJ" ]; then
-            echo "::error::reject files in KernelSU-Next after glue: $REJ"; for r in $REJ; do echo "--- $r"; sed -n '1,60p' "$r"; done; exit 1
+          if REJ="$(find KernelSU-Next \( -name '*.rej' -o -name '*.orig' \))"; [ -n "$REJ" ]; then
+            echo "::error::reject/backup files in KernelSU-Next after glue: $REJ"; for r in $REJ; do echo "--- $r"; sed -n '1,60p' "$r"; done; exit 1
           fi
 
           # ---- 7. hard evidence that the pieces are in place
           grep -qE '^config KSU_SUSFS$' drivers/kernelsu/Kconfig \
             || { echo "::error::glue did not add 'config KSU_SUSFS' to drivers/kernelsu/Kconfig"; exit 1; }
-          grep -qs 'susfs' drivers/kernelsu/Makefile drivers/kernelsu/Kbuild \
-            || { echo "::error::KernelSU-Next kernel/Makefile|Kbuild does not build any SUSFS glue"; exit 1; }
+          for gf in core/init.c selinux/selinux.c selinux/rules.c supercall/dispatch.c supercall/supercall.c hook/setuid_hook.c; do
+            grep -q 'CONFIG_KSU_SUSFS' "drivers/kernelsu/$gf" || { echo "::error::SUSFS glue hook missing in drivers/kernelsu/$gf"; exit 1; }
+          done
+          grep -q 'susfs_init();' drivers/kernelsu/core/init.c || { echo "::error::susfs_init() is not called from KernelSU-Next init"; exit 1; }
           grep -q 'CONFIG_KSU_SUSFS_SUS_MOUNT' fs/namespace.c \
             || { echo "::error::sus_mount hunks are not present in fs/namespace.c"; exit 1; }
           [ -s include/linux/susfs.h ] && [ -s include/linux/susfs_def.h ] && [ -s fs/susfs.c ] || { echo "::error::SUSFS core files not installed"; exit 1; }
