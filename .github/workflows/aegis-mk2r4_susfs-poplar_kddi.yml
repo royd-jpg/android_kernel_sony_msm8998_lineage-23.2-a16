@@ -24,6 +24,12 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), h0353914-
 # written against. Hunk policy is explicit: --fuzz=0 everywhere, one --fuzz=2 retry recorded as an adaptation, and a hard
 # failure with the .rej dumped if neither lands. SUSFS is never silently dropped.
 #
+# SUSFS SOURCE FIX (this revision): github.com/faryx/susfs4ksu is not publicly resolvable (git asks for credentials), so SUSFS now comes from
+# gitlab.com/simonpunk/susfs4ksu `kernel-4.19` (v1.5.3), pinned by SHA. Its layout is kernel_patches/{fs,include/linux,KernelSU}/ + 50_add_susfs_in_kernel-4.19.patch.
+#   * kernel series: fuzz 0 only. Six hunks do not apply to this tree and are ported by an anchored script (audit: aegis-susfs-port.patch).
+#   * KernelSU glue: upstream's targets official KernelSU and does NOT apply to KernelSU-Next legacy e5f5ec99; a ported glue must be supplied
+#     through SUSFS_GLUE_URL + SUSFS_GLUE_SHA256, otherwise the SUSFS step fails by design (enable_susfs=false builds without SUSFS).
+#
 # CLANG 22 RESOLUTION: a pinned clang revision can 404 (it did: clang-r596125 is not in refs/heads/main). The clang22
 # arm therefore resolves in three steps — CLANG22_URL override, then the pinned CLANG22_REV, then discovery over the real
 # clang-r* directories in the repo listing — and accepts an archive only after its binary reports the expected version.
@@ -191,8 +197,8 @@ jobs:
       BRANCH: ${{ inputs.branch }}
       ENABLE_KSUN: ${{ inputs.enable_ksun }}
       ENABLE_SUSFS: ${{ inputs.enable_susfs }}
-      # SUSFS sus_su is off by default (smaller blast radius: it drags the seccomp hunks in). Flip here to enable;
-      # Configure then requires CONFIG_SECCOMP=y and asserts the symbol survives.
+      # SUSFS sus_su: KSU_SUSFS_SUS_SU does not exist in the pinned non-GKI SUSFS revision; this must stay 'false' (Validate enforces it).
+      # (kept as a constant so the final-config gate can assert the symbol is absent).
       ENABLE_SUSFS_SUS_SU: 'false'
       ENABLE_NOMOUNT: ${{ inputs.enable_nomount }}
       ENABLE_BBG: ${{ inputs.enable_bbg }}
@@ -207,12 +213,20 @@ jobs:
       # KernelSU-Next `legacy` tip = the gitlink on lineage-24.0_ksu @ 4eaa6d137643 (git describe: v3.4.0-legacy-33-ge5f5ec99)
       KSUN_GITLINK_EXPECT: e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
       IN_KERNEL_SHA: ${{ inputs.kernel_sha }}
-      # SUSFS: 4.19 branch of susfs4ksu. SUSFS_SHA is the pin — empty means "follow the SUSFS_REF tip and warn";
-      # the resolved commit, the SUSFS_VERSION string and the actual Kconfig symbol list are printed and archived.
-      # Set SUSFS_SHA to the resolved value and bump SUSFS_REF by editing this block.
-      SUSFS_REPO: https://github.com/faryx/susfs4ksu.git
+      # SUSFS: simonpunk/susfs4ksu (GitLab), `kernel-4.19` branch (non-GKI 4.19 series). The previous source github.com/faryx/susfs4ksu is
+      # not publicly resolvable (git asks for credentials: the repository is private or does not exist).
+      # SUSFS_SHA pins the exact commit (full 40-hex); the resolved commit, SUSFS_VERSION and the Kconfig symbol list are printed and archived.
+      SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
       SUSFS_REF: kernel-4.19
-      SUSFS_SHA: ''
+      SUSFS_SHA: 2019ababed15bf6b971076922a50510962b9d3ca
+      # Upstream's KernelSU glue patch targets the official KernelSU layout and does NOT apply to KernelSU-Next legacy e5f5ec99.
+      # A ported glue (patch -p1 relative to the KernelSU-Next root) can be supplied here; both fields are then mandatory.
+      SUSFS_GLUE_URL: ''
+      SUSFS_GLUE_SHA256: ''
+      # Pinned feature set of SUSFS v1.5.3 (kernel-4.19): every REQUIRED symbol must be defined by the glued Kconfig; every ENABLE symbol is forced =y
+      # and must survive olddefconfig. Not in this revision: SUS_MAPS, SUS_PROC, SUS_PGRP, SUS_SU. HAS_MAGIC_MOUNT is left at its Kconfig default.
+      SUSFS_SYMBOLS_REQUIRED: 'KSU_SUSFS KSU_SUSFS_HAS_MAGIC_MOUNT KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_OVERLAYFS KSU_SUSFS_TRY_UMOUNT KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG KSU_SUSFS_OPEN_REDIRECT'
+      SUSFS_SYMBOLS_ENABLE: 'KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_TRY_UMOUNT KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS KSU_SUSFS_OPEN_REDIRECT'
       # NoMount: upstream kernel/src builds on 4.19.325 without any compat patch (verified at compile level)
       NOMOUNT_REPO: https://github.com/maxsteeel/nomount.git
       NOMOUNT_TAG: v2.3.0-720
@@ -288,6 +302,15 @@ jobs:
           fi
           if [ "$ENABLE_SUSFS_SUS_SU" = "true" ] && [ "$ENABLE_SUSFS" != "true" ]; then
             echo "::error::ENABLE_SUSFS_SUS_SU=true requires enable_susfs=true"; exit 1
+          fi
+          if [ "$ENABLE_SUSFS_SUS_SU" = "true" ]; then
+            echo "::error::ENABLE_SUSFS_SUS_SU must stay false: KSU_SUSFS_SUS_SU is not defined by the pinned SUSFS non-GKI revision"; exit 1
+          fi
+          [[ "$SUSFS_SYMBOLS_REQUIRED" =~ ^[A-Z0-9_\ ]+$ ]] || { echo "::error::bad SUSFS_SYMBOLS_REQUIRED"; exit 1; }
+          [[ "$SUSFS_SYMBOLS_ENABLE" =~ ^[A-Z0-9_\ ]+$ ]] || { echo "::error::bad SUSFS_SYMBOLS_ENABLE"; exit 1; }
+          if [ -n "$SUSFS_GLUE_URL" ]; then
+            [[ "$SUSFS_GLUE_URL" =~ ^https://[A-Za-z0-9._~:/@%?=\&+-]+$ ]] || { echo "::error::SUSFS_GLUE_URL must be an https URL"; exit 1; }
+            [[ "$SUSFS_GLUE_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::SUSFS_GLUE_SHA256 (64 lowercase hex) is required with SUSFS_GLUE_URL"; exit 1; }
           fi
           if [ -n "$IN_CLANG22_SHA256" ]; then
             [[ "$IN_CLANG22_SHA256" =~ ^[0-9a-fA-F]{64}$ ]] || { echo "::error::clang22_sha256 must be 64 hex"; exit 1; }
@@ -671,165 +694,224 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          export GIT_TERMINAL_PROMPT=0
           cd "$KDIR"
           SF="$RUNNER_TEMP/susfs"
           rm -rf "$SF"; mkdir -p "$SF" "$ART"
           git -C "$SF" init -q
 
-          # ---- 1. resolve the pin. heads, then tags, then the exact SHA. Never silently follow a different ref.
-          resolve_ref() {
-            local r="$1"
-            if git -C "$SF" fetch -q --depth=1 "$SUSFS_REPO" "refs/heads/$r" 2>/dev/null; then return 0; fi
-            if git -C "$SF" fetch -q --depth=1 "$SUSFS_REPO" "refs/tags/$r" 2>/dev/null; then return 0; fi
-            return 1
-          }
-          if ! resolve_ref "$SUSFS_REF"; then
-            echo "::error::SUSFS_REF '$SUSFS_REF' is neither a branch nor a tag in $SUSFS_REPO"
+          # ---- 1. repository reachability. Separates "cannot reach / authenticate" from "no such branch".
+          echo "+ git ls-remote --symref $SUSFS_REPO HEAD"
+          if ! git ls-remote --symref "$SUSFS_REPO" HEAD > "$SF/remote-head.txt" 2> "$SF/remote-error.txt"; then
+            cat "$SF/remote-error.txt" >&2
+            echo "::error::Cannot access SUSFS repository $SUSFS_REPO."
+            echo "::error::Check repository URL, visibility, and credentials (github.com reports a missing repository and a private one identically: 'could not read Username')."
             exit 1
           fi
-          REF_TIP="$(git -C "$SF" rev-parse FETCH_HEAD)"
+          cat "$SF/remote-head.txt"; cp "$SF/remote-head.txt" "$ART/susfs-remote-head.txt"
+
+          # ---- 2. the ref must exist as a branch or tag; errors are shown, never discarded.
+          echo "+ git ls-remote --heads --tags $SUSFS_REPO refs/heads/$SUSFS_REF refs/tags/$SUSFS_REF"
+          if ! git ls-remote --heads --tags "$SUSFS_REPO" "refs/heads/$SUSFS_REF" "refs/tags/$SUSFS_REF" > "$SF/ref.txt" 2> "$SF/ref-error.txt"; then
+            cat "$SF/ref-error.txt" >&2
+            echo "::error::git ls-remote failed for ref '$SUSFS_REF' in $SUSFS_REPO"; exit 1
+          fi
+          if [ ! -s "$SF/ref.txt" ]; then
+            echo "::error::SUSFS_REF '$SUSFS_REF' is neither a branch nor a tag in $SUSFS_REPO. Branches present:"
+            git ls-remote --heads "$SUSFS_REPO" | sed 's#.*refs/heads/#  #' >&2 || true
+            exit 1
+          fi
+          cat "$SF/ref.txt"
+          REFNAME="$(awk 'NR==1{print $2}' "$SF/ref.txt")"
+          echo "+ git fetch --depth=1 $SUSFS_REPO $REFNAME"
+          git -C "$SF" fetch --depth=1 "$SUSFS_REPO" "$REFNAME"
+          REF_TIP="$(git -C "$SF" rev-parse 'FETCH_HEAD^{commit}')"
           if [ -n "$SUSFS_SHA" ]; then
-            if [ "$REF_TIP" = "$SUSFS_SHA" ]; then
-              :
-            elif git -C "$SF" fetch -q --depth=1 "$SUSFS_REPO" "$SUSFS_SHA" 2>/dev/null; then
-              [ "$(git -C "$SF" rev-parse FETCH_HEAD)" = "$SUSFS_SHA" ] || { echo "::error::fetched commit is not $SUSFS_SHA"; exit 1; }
-            else
-              echo "::error::SUSFS_SHA $SUSFS_SHA not reachable in $SUSFS_REPO, and '$SUSFS_REF' tip is $REF_TIP"
-              exit 1
+            if [ "$REF_TIP" != "$SUSFS_SHA" ]; then
+              echo "::notice::'$SUSFS_REF' tip is $REF_TIP; building the pinned $SUSFS_SHA (bump SUSFS_SHA deliberately to follow the tip)"
+              echo "+ git fetch --depth=1 $SUSFS_REPO $SUSFS_SHA"
+              git -C "$SF" fetch --depth=1 "$SUSFS_REPO" "$SUSFS_SHA" \
+                || { echo "::error::pinned SUSFS_SHA $SUSFS_SHA cannot be fetched from $SUSFS_REPO"; exit 1; }
+              [ "$(git -C "$SF" rev-parse 'FETCH_HEAD^{commit}')" = "$SUSFS_SHA" ] || { echo "::error::fetched commit is not $SUSFS_SHA"; exit 1; }
             fi
           else
             echo "::warning::SUSFS is NOT pinned: following '$SUSFS_REF' tip $REF_TIP. Set SUSFS_SHA to this value to pin."
           fi
           git -C "$SF" checkout -q FETCH_HEAD
           SUSFS_HEAD="$(git -C "$SF" rev-parse HEAD)"
-          echo "SUSFS source: $SUSFS_REPO @ $SUSFS_HEAD ($(git -C "$SF" log -1 --format='%h %ad %s' --date=short))"
+          [[ "$SUSFS_HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::could not resolve a 40-hex SUSFS commit (got '$SUSFS_HEAD')"; exit 1; }
+          echo "SUSFS source: $SUSFS_REPO ref=$SUSFS_REF commit=$SUSFS_HEAD ($(git -C "$SF" log -1 --format='%h %ad %s' --date=short))"
           echo "SUSFS_HEAD=$SUSFS_HEAD" >> "$GITHUB_ENV"
+          echo "$SUSFS_HEAD" > "$ART/susfs-resolved-commit.txt"
+          git -C "$SF" ls-tree -r --name-only HEAD | grep -E '^kernel_patches/' > "$ART/susfs-layout.txt" || true
 
-          # ---- 2. layout: core file (fs/ or kernel/), headers, patch dirs
-          if [ -s "$SF/fs/susfs.c" ]; then SRC_REL=fs; elif [ -s "$SF/kernel/susfs.c" ]; then SRC_REL=kernel; else
-            echo "::error::$SUSFS_REPO@$SUSFS_HEAD has neither fs/susfs.c nor kernel/susfs.c"; exit 1; fi
-          for f in include/linux/susfs.h include/linux/susfs_def.h; do
-            [ -s "$SF/$f" ] || { echo "::error::$f missing in $SUSFS_REPO@$SUSFS_HEAD"; exit 1; }
+          # ---- 3. layout of simonpunk/susfs4ksu non-GKI branches: kernel_patches/{fs,include/linux,KernelSU}/ + 50_add_susfs_in_kernel-<ver>.patch
+          KP="$SF/kernel_patches"
+          KPATCH="$KP/50_add_susfs_in_kernel-4.19.patch"
+          GLUE="$KP/KernelSU/10_enable_susfs_for_ksu.patch"
+          for f in fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h 50_add_susfs_in_kernel-4.19.patch; do
+            [ -s "$KP/$f" ] || { echo "::error::kernel_patches/$f missing in $SUSFS_REPO@$SUSFS_HEAD; layout found:"; cat "$ART/susfs-layout.txt" >&2; exit 1; }
           done
-          PATCHDIR="$SF/kernel_patches"
-          [ -d "$PATCHDIR" ] || { echo "::error::no kernel_patches/ in $SUSFS_REPO@$SUSFS_HEAD"; exit 1; }
-          GLUEDIR=""
-          for d in "$PATCHDIR/KernelSU-Next" "$PATCHDIR/KernelSU"; do [ -d "$d" ] && { GLUEDIR="$d"; break; }; done
-          [ -n "$GLUEDIR" ] || { echo "::error::no kernel_patches/KernelSU-Next (or KernelSU) glue patch directory"; exit 1; }
-          echo "core: $SRC_REL/susfs.c   glue dir: ${GLUEDIR#$SF/}"
+          cp -f "$KP/fs/susfs.c" fs/susfs.c
+          cp -f "$KP/include/linux/susfs.h" "$KP/include/linux/susfs_def.h" include/linux/
+          SUSFS_VERSION="$(sed -n 's/^#define SUSFS_VERSION "\(.*\)"$/\1/p' include/linux/susfs.h | head -1)"
+          [ -n "$SUSFS_VERSION" ] || { echo "::error::no SUSFS_VERSION in include/linux/susfs.h"; exit 1; }
+          echo "SUSFS_VERSION=$SUSFS_VERSION" >> "$GITHUB_ENV"
+          echo "core copied: fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h (version $SUSFS_VERSION); sus_su.c/.h not copied (SUS_SU is not part of the non-GKI series)"
 
-          # ---- 3. copy the core + headers in
-          cp -f "$SF/$SRC_REL/susfs.c" "$SRC_REL/susfs.c"
-          cp -f "$SF"/include/linux/susfs*.h include/linux/
-          echo "copied: $SRC_REL/susfs.c $(cd "$SF" && ls include/linux/susfs*.h | tr '\n' ' ')"
+          # ---- 4. kernel-side series. fuzz 0 ONLY: fuzz 2 was shown to relocate the vfs_kern_mount hunk into clone_mnt on this tree.
+          # The hunks known not to apply on lineage-24.0_ksu (fs_context backport, vfsmount-aware may_create, extra includes) are
+          # ported by an anchored script below; any other reject set is fatal.
+          echo "+ patch -p1 --fuzz=0 --forward --no-backup-if-mismatch --batch < ${KPATCH#$SF/}"
+          set +e
+          patch -p1 --fuzz=0 --forward --no-backup-if-mismatch --batch < "$KPATCH" > "$ART/susfs-kernel-patch-fuzz0.log" 2>&1
+          PRC=$?
+          set -e
+          grep -E 'FAILED|out of [0-9]+ hunk' "$ART/susfs-kernel-patch-fuzz0.log" || true
+          REJ_NOW="$(find . -name '*.rej' -not -path './KernelSU-Next/*' | sed 's#^\./##' | sort | while read -r r; do printf '%s:%s ' "$r" "$(grep -c '^@@' "$r")"; done)"
+          REJ_OK="fs/Makefile.rej:1 fs/namei.c.rej:1 fs/namespace.c.rej:2 fs/proc/task_mmu.c.rej:1 include/linux/mount.h.rej:1 "
+          dump_rej() { for r in $(find . -name '*.rej' | sort); do echo "--- $r"; sed -n '1,60p' "$r"; done; }
+          if [ "$PRC" -eq 0 ] && [ -z "$REJ_NOW" ]; then
+            echo "kernel series applied cleanly at fuzz 0"
+          elif [ "$PRC" -eq 1 ] && [ "$REJ_NOW" = "$REJ_OK" ]; then
+            echo "reject set equals the vetted set for this tree: $REJ_NOW"
+            PORTFILES="fs/namespace.c fs/proc/task_mmu.c include/linux/mount.h fs/namei.c"
+            PB="$RUNNER_TEMP/susfs-port-before"; rm -rf "$PB"; mkdir -p "$PB"
+            for f in $PORTFILES; do mkdir -p "$PB/$(dirname "$f")"; cp -p "$f" "$PB/$f"; done
+            cat > "$RUNNER_TEMP/aegis_susfs_port.py" <<'PY'
+          #!/usr/bin/env python3
+          """Aegis Mk2r4: hand-port of the six SUSFS 4.19 hunks that do not apply at fuzz 0 on lineage-24.0_ksu (4.19.325).
+          Reasons (verified against the tree): fs_context backport (vfs_create_mount instead of vfs_kern_mount), vfsmount-aware
+          may_create(mnt, dir, child) + inode_permission2(), extra includes (fs_context.h, ctype.h), mount.h with data before KABI slots.
+          Two-phase: every anchor must match exactly once before any file is written."""
+          import os, sys
+          root = sys.argv[1]
+          PLAN = {}
+          def load(path):
+              p = os.path.join(root, path)
+              if p not in PLAN:
+                  PLAN[p] = open(p).read()
+              return p
+          def edit(path, name, old, new):
+              p = load(path)
+              n = PLAN[p].count(old)
+              if n != 1:
+                  sys.exit("susfs-port: %s [%s]: anchor matched %d times (want 1)" % (path, name, n))
+              PLAN[p] = PLAN[p].replace(old, new)
 
-          # ---- 4. version patch series, two-tier hunk policy
-          PATCHSET=()
-          shopt -s nullglob
-          for p in "$PATCHDIR"/*.patch; do PATCHSET+=("$p"); done
-          if [ "${#PATCHSET[@]}" -eq 0 ]; then
-            for p in "$PATCHDIR/4.19"/*.patch; do PATCHSET+=("$p"); done
-          fi
-          shopt -u nullglob
-          [ "${#PATCHSET[@]}" -gt 0 ] || { echo "::error::no kernel patch files under ${PATCHDIR#$SF/}"; exit 1; }
-          echo "patch series (${#PATCHSET[@]} files): $(for p in "${PATCHSET[@]}"; do basename "$p"; done | tr '\n' ' ')"
-
-          FAILED=()
-          for p in "${PATCHSET[@]}"; do
-            n="$(basename "$p")"
-            if patch -p1 --fuzz=0 --forward --dry-run --silent < "$p" >/dev/null 2>&1; then
-              patch -p1 --fuzz=0 --forward --no-backup-if-mismatch < "$p" >/dev/null
-              echo "  fuzz 0  : $n"
-            else
-              FAILED+=("$p")
-            fi
-          done
-          if [ "${#FAILED[@]}" -gt 0 ]; then
-            echo "--- ${#FAILED[@]} patch file(s) failed at fuzz 0; retrying with fuzz 2 (recorded adaptation) ---"
-            for p in "${FAILED[@]}"; do
-              n="$(basename "$p")"
-              if patch -p1 --fuzz=2 --forward --dry-run --silent < "$p" >/dev/null 2>&1; then
-                patch -p1 --fuzz=2 --forward --no-backup-if-mismatch < "$p" > "$ART/susfs-fuzz2-$n.log" 2>&1 || true
-                echo "$n" >> "$ART/susfs-fuzz2.txt"
-                echo "::warning::SUSFS hunk adaptation: $n needed fuzz 2 (log: susfs-fuzz2-$n.log)"
-                grep -E '^(Hunk|Now at)' "$ART/susfs-fuzz2-$n.log" || true
-              else
-                patch -p1 --fuzz=0 --forward --no-backup-if-mismatch < "$p" > "$ART/susfs-reject-$n.log" 2>&1 || true
-                echo "::error::SUSFS patch $n applies with neither fuzz 0 nor fuzz 2 — see susfs-reject-$n.log"
-                BAD=1
-              fi
-            done
-            [ "${BAD:-0}" -eq 0 ] || {
-              for r in $(find . -name '*.rej' | sort); do echo "--- $r"; sed -n '1,40p' "$r"; done
-              exit 1
-            }
+          edit("fs/namespace.c", "includes+externs",
+           '#include <linux/fs_context.h>\n\n#include "pnode.h"\n#include "internal.h"\n\n/* Maximum number of mounts in a mount namespace */\n',
+           '#include <linux/fs_context.h>\n'
+           '#if defined(CONFIG_KSU_SUSFS_SUS_MOUNT) || defined(CONFIG_KSU_SUSFS_TRY_UMOUNT)\n#include <linux/susfs_def.h>\n#endif\n\n'
+           '#include "pnode.h"\n#include "internal.h"\n\n'
+           '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\nextern bool susfs_is_current_ksu_domain(void);\nextern bool susfs_is_current_zygote_domain(void);\n'
+           '#define CL_SUSFS_COPY_MNT_NS 0x1000000\n#define DEFAULT_SUS_MNT_GROUP_ID 1000\n#endif\n\n'
+           '#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT\nextern int susfs_auto_add_sus_bind_mount(const char *pathname, struct path *path_target);\n#endif\n'
+           '#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT\nextern void susfs_auto_add_try_umount_for_bind_mount(struct path *path);\n#endif\n'
+           '#ifdef CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT\nextern void susfs_auto_add_sus_ksu_default_mount(const char __user *to_pathname);\n#endif\n\n'
+           '/* Maximum number of mounts in a mount namespace */\n')
+          edit("fs/namespace.c", "vfs_create_mount",
+           '\tmnt->mnt_parent\t\t= mnt;\n\n\tlock_mount_hash();\n\tlist_add_tail(&mnt->mnt_instance, &mnt->mnt.mnt_sb->s_mounts);\n',
+           '\tmnt->mnt_parent\t\t= mnt;\n\n'
+           '#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\tif (susfs_is_current_zygote_domain()) {\n\t\tmnt->mnt.susfs_orig_mnt_id = mnt->mnt_id;\n'
+           '\t\tmnt->mnt_id = current->susfs_last_fake_mnt_id++;\n\t}\n#endif\n\n'
+           '\tlock_mount_hash();\n\tlist_add_tail(&mnt->mnt_instance, &mnt->mnt.mnt_sb->s_mounts);\n')
+          edit("fs/proc/task_mmu.c", "include",
+           '#include <linux/mm_inline.h>\n#include <linux/ctype.h>\n',
+           '#include <linux/mm_inline.h>\n#include <linux/ctype.h>\n#ifdef CONFIG_KSU_SUSFS_SUS_KSTAT\n#include <linux/susfs_def.h>\n#endif\n')
+          edit("include/linux/mount.h", "vfsmount kabi slot",
+           '\tANDROID_KABI_RESERVE(3);\n\tANDROID_KABI_RESERVE(4);\n} __randomize_layout;\n',
+           '\tANDROID_KABI_RESERVE(3);\n#ifdef CONFIG_KSU_SUSFS_SUS_MOUNT\n\tANDROID_KABI_USE(4, u64 susfs_orig_mnt_id);\n#else\n\tANDROID_KABI_RESERVE(4);\n#endif\n'
+           '#if defined(CONFIG_KSU_SUSFS) && !defined(ANDROID_KABI_RESERVE)\n\tu64 susfs_orig_mnt_id;\n#endif\n} __randomize_layout;\n')
+          edit("fs/namei.c", "may_create",
+           'static inline int may_create(struct vfsmount *mnt, struct inode *dir, struct dentry *child)\n{\n\tstruct user_namespace *s_user_ns;\n\taudit_inode_child(dir, child, AUDIT_TYPE_CHILD_CREATE);\n\tif (child->d_inode)\n\t\treturn -EEXIST;\n',
+           'static inline int may_create(struct vfsmount *mnt, struct inode *dir, struct dentry *child)\n{\n#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tint error;\n#endif\n\tstruct user_namespace *s_user_ns;\n'
+           '\taudit_inode_child(dir, child, AUDIT_TYPE_CHILD_CREATE);\n'
+           '#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tif (child->d_inode && unlikely(child->d_inode->i_state & INODE_STATE_SUS_PATH) && likely(current->susfs_task_state & TASK_STRUCT_NON_ROOT_USER_APP_PROC)) {\n'
+           '\t\terror = inode_permission2(mnt, dir, MAY_WRITE | MAY_EXEC);\n\t\tif (error) {\n\t\t\treturn error;\n\t\t}\n\t\treturn -ENOENT;\n\t}\n#endif\n'
+           '\tif (child->d_inode)\n\t\treturn -EEXIST;\n')
+          for p, s in PLAN.items():
+              open(p, "w").write(s)
+          print("susfs-port: ported namespace.c(includes+vfs_create_mount) task_mmu.c mount.h namei.c(may_create)")
+          PY
+            python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$RUNNER_TEMP/aegis_susfs_port.py"
+            python3 -I "$RUNNER_TEMP/aegis_susfs_port.py" "$KDIR"
+            : > "$ART/aegis-susfs-port.patch"
+            for f in $PORTFILES; do diff -u --label "a/$f" --label "b/$f" "$PB/$f" "$f" >> "$ART/aegis-susfs-port.patch" || true; done
+            find . -name '*.rej' -not -path './KernelSU-Next/*' -print -delete
+            echo "ported (file:hunks) ${REJ_OK}-> audit: aegis-susfs-port.patch; the fs/Makefile hunk is covered by the wiring step below"
+          else
+            echo "::error::SUSFS kernel series: patch rc=$PRC, rejects '${REJ_NOW:-none}' (vetted set: '$REJ_OK'). See susfs-kernel-patch-fuzz0.log"
+            dump_rej
+            exit 1
           fi
           if REJ="$(find . -name '*.rej')"; [ -n "$REJ" ]; then echo "::error::reject files remain: $REJ"; exit 1; fi
+          [ "$(grep -c 'susfs_is_current_zygote_domain' fs/namespace.c)" -ge 3 ] || { echo "::error::sus_mount call sites missing from fs/namespace.c"; exit 1; }
+          grep -q 'susfs_orig_mnt_id' include/linux/mount.h || { echo "::error::struct vfsmount lacks susfs_orig_mnt_id"; exit 1; }
+          grep -q 'susfs_task_state' include/linux/sched.h || { echo "::error::task_struct lacks susfs_task_state"; exit 1; }
 
-          # ---- 5. wiring, idempotent (the series may or may not have done it)
-          python3 - "$SRC_REL" <<'PY'
-          import sys
-          src = sys.argv[1]
-          mk = "fs/Makefile" if src == "fs" else "kernel/Makefile"
+          # ---- 5. build wiring (the series' fs/Makefile hunk does not match this tree), idempotent
+          python3 - <<'PY'
+          mk = "fs/Makefile"
           s = open(mk).read()
           if "susfs.o" not in s:
               open(mk, "w").write(s + ("" if s.endswith("\n") else "\n") + "obj-$(CONFIG_KSU_SUSFS)\t+= susfs.o\n")
               print("wired %s (added)" % mk)
           else:
-              print("wired %s (already present from the series)" % mk)
+              print("wired %s (already present)" % mk)
           PY
-          grep -q 'susfs\.o' fs/Makefile kernel/Makefile || { echo "::error::susfs.o is not wired into any Makefile"; exit 1; }
+          grep -q 'susfs\.o' fs/Makefile || { echo "::error::susfs.o is not wired into fs/Makefile"; exit 1; }
 
-          # ---- 6. KernelSU-Next glue (defines CONFIG_KSU_SUSFS* and the supercall hooks)
-          shopt -s nullglob
-          GLUE=("$GLUEDIR"/*.patch)
-          shopt -u nullglob
-          [ "${#GLUE[@]}" -gt 0 ] || { echo "::error::glue patch directory ${GLUEDIR#$SF/} is empty"; exit 1; }
-          for p in "${GLUE[@]}"; do
-            n="$(basename "$p")"
-            if patch -d KernelSU-Next -p1 --fuzz=0 --forward --dry-run --silent < "$p" >/dev/null 2>&1; then
-              patch -d KernelSU-Next -p1 --fuzz=0 --forward --no-backup-if-mismatch < "$p" >/dev/null
-              echo "  glue fuzz 0: $n"
-            elif patch -d KernelSU-Next -p1 --fuzz=2 --forward --dry-run --silent < "$p" >/dev/null 2>&1; then
-              patch -d KernelSU-Next -p1 --fuzz=2 --forward --no-backup-if-mismatch < "$p" > "$ART/susfs-glue-fuzz2-$n.log" 2>&1 || true
-              echo "::warning::KernelSU-Next glue $n needed fuzz 2 (log: susfs-glue-fuzz2-$n.log)"
-            else
-              patch -d KernelSU-Next -p1 --fuzz=0 --forward --no-backup-if-mismatch < "$p" > "$ART/susfs-glue-reject-$n.log" 2>&1 || true
-              echo "::error::KernelSU-Next glue patch $n does not apply — see susfs-glue-reject-$n.log"; exit 1
-            fi
-          done
+          # ---- 6. KernelSU-Next glue (defines CONFIG_KSU_SUSFS*, susfs_is_current_*_domain and the supercall hooks)
+          if [ -n "$SUSFS_GLUE_URL" ]; then
+            echo "+ curl -fsSL $SUSFS_GLUE_URL (override; sha256 $SUSFS_GLUE_SHA256)"
+            curl -fsSL --retry 2 --connect-timeout 20 "$SUSFS_GLUE_URL" -o "$SF/glue-override.patch"
+            echo "$SUSFS_GLUE_SHA256  $SF/glue-override.patch" | sha256sum -c - || { echo "::error::SUSFS_GLUE_URL content does not match SUSFS_GLUE_SHA256"; exit 1; }
+            GLUE="$SF/glue-override.patch"
+          fi
+          [ -s "$GLUE" ] || { echo "::error::glue patch ${GLUE#$SF/} missing"; exit 1; }
+          GN="$(basename "$GLUE")"
+          echo "glue: ${GLUE#$SF/} -> KernelSU-Next @ $KSUN_HEAD"
+          echo "+ patch -d KernelSU-Next -p1 --fuzz=0 --forward --batch --dry-run < $GN"
+          if patch -d KernelSU-Next -p1 --fuzz=0 --forward --batch --dry-run < "$GLUE" > "$ART/susfs-glue-dryrun0-$GN.log" 2>&1; then
+            patch -d KernelSU-Next -p1 --fuzz=0 --forward --no-backup-if-mismatch --batch < "$GLUE" > "$ART/susfs-glue-apply-$GN.log" 2>&1
+            echo "  glue fuzz 0: $GN"
+          else
+            sed -n '1,60p' "$ART/susfs-glue-dryrun0-$GN.log" >&2
+            echo "::error::SUSFS glue $GN does not apply cleanly to KernelSU-Next $KSUN_HEAD at --fuzz=0 (see susfs-glue-dryrun0-$GN.log)."
+            echo "::error::Upstream susfs4ksu glue targets the official KernelSU layout (kernel/core_hook.c, sucompat.c, ...); KernelSU-Next legacy has a different layout. Supply a ported glue via SUSFS_GLUE_URL + SUSFS_GLUE_SHA256."
+            exit 1
+          fi
+          if REJ="$(find KernelSU-Next -name '*.rej')"; [ -n "$REJ" ]; then
+            echo "::error::reject files in KernelSU-Next after glue: $REJ"; for r in $REJ; do echo "--- $r"; sed -n '1,60p' "$r"; done; exit 1
+          fi
 
-          # ---- 7. hard evidence that the pieces are actually in place
+          # ---- 7. hard evidence that the pieces are in place
           grep -qE '^config KSU_SUSFS$' drivers/kernelsu/Kconfig \
-            || { echo "::error::glue patch did not add 'config KSU_SUSFS' to drivers/kernelsu/Kconfig (KernelSU-Next Kconfig)"; exit 1; }
-          grep -q 'susfs' drivers/kernelsu/Makefile \
-            || { echo "::error::KernelSU-Next kernel/Makefile does not build the SUSFS glue object"; exit 1; }
-          grep -q 'susfs_sus_mount' fs/namespace.c \
+            || { echo "::error::glue did not add 'config KSU_SUSFS' to drivers/kernelsu/Kconfig"; exit 1; }
+          grep -qs 'susfs' drivers/kernelsu/Makefile drivers/kernelsu/Kbuild \
+            || { echo "::error::KernelSU-Next kernel/Makefile|Kbuild does not build any SUSFS glue"; exit 1; }
+          grep -q 'CONFIG_KSU_SUSFS_SUS_MOUNT' fs/namespace.c \
             || { echo "::error::sus_mount hunks are not present in fs/namespace.c"; exit 1; }
-          grep -q 'susfs' fs/internal.h \
-            || { echo "::error::sus_mount declarations are not present in fs/internal.h"; exit 1; }
-          grep -qE 'ksu_' fs/namespace.c \
-            || { echo "::error::KernelSU-Next's own fs/namespace.c changes disappeared"; exit 1; }
-          [ -s include/linux/susfs.h ] && [ -s include/linux/susfs_def.h ] || { echo "::error::SUSFS headers not installed"; exit 1; }
+          [ -s include/linux/susfs.h ] && [ -s include/linux/susfs_def.h ] && [ -s fs/susfs.c ] || { echo "::error::SUSFS core files not installed"; exit 1; }
 
-          # ---- 8. archive the audit trail
-          SUSFS_VERSION="$(sed -n 's/^#define SUSFS_VERSION \(.*\)$/\1/p' include/linux/susfs_def.h | head -1)"
-          echo "SUSFS_VERSION=$SUSFS_VERSION" >> "$GITHUB_ENV"
-          echo "SUSFS version: ${SUSFS_VERSION:-unknown}"
+          # ---- 8. symbols this revision actually defines must include every one this workflow relies on
           grep -E '^config KSU_SUSFS' drivers/kernelsu/Kconfig | awk '{print $2}' | sort > "$ART/susfs-symbols.txt"
           echo "SUSFS Kconfig symbols defined by this revision:"; cat "$ART/susfs-symbols.txt"
-          grep -q '^KSU_SUSFS$' "$ART/susfs-symbols.txt" || { echo "::error::this SUSFS revision has no CONFIG_KSU_SUSFS"; exit 1; }
-          grep -qE '^KSU_SUSFS_(SUS_PATH|SUS_MOUNT|SUS_KSTAT)$' "$ART/susfs-symbols.txt" \
-            || { echo "::error::this SUSFS revision lacks the core sus_path/sus_mount/sus_kstat symbols; expected name set changed"; exit 1; }
+          for s in $SUSFS_SYMBOLS_REQUIRED; do
+            grep -qxF "$s" "$ART/susfs-symbols.txt" || { echo "::error::Required SUSFS symbol missing: $s"; exit 1; }
+          done
           {
             echo "susfs repo : $SUSFS_REPO"
+            echo "susfs ref  : $SUSFS_REF  tip at resolve time: $REF_TIP"
             echo "susfs commit: $SUSFS_HEAD ($(git -C "$SF" log -1 --format='%ad %s' --date=short))"
-            echo "susfs version: ${SUSFS_VERSION:-unknown}"
-            echo "core file: $SRC_REL/susfs.c"
-            echo "fuzz-2 adaptations: $(cat "$ART/susfs-fuzz2.txt" 2>/dev/null | tr '\n' ' ' || echo none)"
-            echo "namespace.c: $(grep -c 'susfs_sus_mount' fs/namespace.c) sus_mount sites, $(grep -cE 'ksu_' fs/namespace.c) ksu_ references preserved"
+            echo "susfs version: $SUSFS_VERSION"
+            echo "kernel series: kernel_patches/50_add_susfs_in_kernel-4.19.patch (fuzz 0; vetted rejects ported by aegis_susfs_port.py)"
+            echo "glue: ${GLUE#$SF/} -> KernelSU-Next $KSUN_HEAD"
+            echo "fuzz-2 adaptations: $(cat "$ART/susfs-fuzz2.txt" 2>/dev/null | tr '\n' ' ' || true)"
+            echo "namespace.c: $(grep -c 'susfs_is_current_zygote_domain' fs/namespace.c) sus_mount references"
           } | tee "$ART/susfs-apply.txt"
-          echo "SUSFS applied: $SUSFS_REPO @ $SUSFS_HEAD (${SUSFS_VERSION:-unknown})"
+          echo "SUSFS applied: $SUSFS_REPO @ $SUSFS_HEAD ($SUSFS_VERSION)"
 
       - name: Apply NoMount v2.3.0-720 (upstream maxsteeel/nomount, no compat patch on 4.19)
         if: ${{ inputs.enable_nomount }}
@@ -1049,11 +1131,10 @@ jobs:
               ./scripts/config --file out/.config -d KSU_DEBUG
             fi
           fi
-          # SUSFS: symbols are defined by the patched KernelSU-Next Kconfig (CONFIG_KSU_SUSFS*), so they can only be set with KSU on.
+          # SUSFS: symbols are defined by the glued KernelSU-Next Kconfig (CONFIG_KSU_SUSFS*), so they can only be set with KSU on.
+          # The enable list is the pinned feature set of the pinned SUSFS revision (SUSFS_SYMBOLS_ENABLE); nothing is guessed.
           if [ "$ENABLE_SUSFS" = "true" ] && [ "$ENABLE_KSUN" = "true" ]; then
-            for s in KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT \
-                     KSU_SUSFS_SUS_MAPS KSU_SUSFS_SUS_PROC KSU_SUSFS_SUS_PGRP KSU_SUSFS_OPEN_REDIRECT \
-                     KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS; do
+            for s in $SUSFS_SYMBOLS_ENABLE; do
               ./scripts/config --file out/.config -e "$s"
             done
             if grep -qx 'CONFIG_OVERLAY_FS=y' out/.config; then
@@ -1061,12 +1142,7 @@ jobs:
             else
               echo "::notice::OVERLAY_FS is not y in the resolved config: CONFIG_KSU_SUSFS_SUS_OVERLAYFS left off"
             fi
-            if [ "$ENABLE_SUSFS_SUS_SU" = "true" ]; then
-              grep -qx 'CONFIG_SECCOMP=y' out/.config || { echo "::error::ENABLE_SUSFS_SUS_SU=true needs CONFIG_SECCOMP=y in the resolved config"; exit 1; }
-              ./scripts/config --file out/.config -e KSU_SUSFS_SUS_SU
-            fi
-            ./scripts/config --file out/.config -d KSU_SUSFS_SUS_KSTAT_STATICALLY
-            ./scripts/config --file out/.config -d KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
+            ./scripts/config --file out/.config -d KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG -d KSU_SUSFS_SUS_SU
           fi
           if [ "$ENABLE_NOMOUNT" = "true" ]; then ./scripts/config --file out/.config -e NOMOUNT; fi
           if [ "$ENABLE_BBG" = "true" ]; then
@@ -1122,8 +1198,7 @@ jobs:
           # merge_config, a renamed symbol, an unmet dependency) is exactly the failure mode this workflow must not hide.
           if [ "$ENABLE_SUSFS" = "true" ] && [ "$ENABLE_KSUN" = "true" ]; then
             SMISS=0
-            for s in KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT \
-                     KSU_SUSFS_SUS_MAPS KSU_SUSFS_SUS_PROC KSU_SUSFS_SUS_PGRP KSU_SUSFS_OPEN_REDIRECT; do
+            for s in $SUSFS_SYMBOLS_ENABLE; do
               grep -qxF "CONFIG_$s=y" out/.config || {
                 echo "::error::SUSFS symbol CONFIG_$s did not survive configuration regeneration"
                 echo "::error::symbols this SUSFS revision defines: $(tr '\n' ' ' < "$ART/susfs-symbols.txt")"
@@ -1131,8 +1206,9 @@ jobs:
               }
             done
             [ "$SMISS" -eq 0 ] || exit 1
+            if grep -qx 'CONFIG_OVERLAY_FS=y' out/.config; then must CONFIG_KSU_SUSFS_SUS_OVERLAYFS=y; fi
+            mustnot 'CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y'
             mustnot 'CONFIG_KSU_SUSFS_SUS_SU=y'
-            if [ "$ENABLE_SUSFS_SUS_SU" = "true" ]; then must CONFIG_KSU_SUSFS_SUS_SU=y; fi
           else
             mustnot 'CONFIG_KSU_SUSFS=[ym]'
           fi
@@ -1293,7 +1369,7 @@ jobs:
           need() { [ "$(cfgv "$1")" = "y" ] || { echo "::error::CONFIG_$1 is not y in the final out/.config"; exit 1; }; }
           need KPROBES
           if [ "$ENABLE_KSUN" = "true" ];    then need KSU; need KSU_KPROBES_HOOK; fi
-          if [ "$ENABLE_SUSFS" = "true" ];   then need KSU_SUSFS; need KSU_SUSFS_SUS_MOUNT; need KSU_SUSFS_SUS_PATH; fi
+          if [ "$ENABLE_SUSFS" = "true" ];   then for s in $SUSFS_SYMBOLS_ENABLE; do need "$s"; done; fi
           if [ "$ENABLE_NOMOUNT" = "true" ]; then need NOMOUNT; fi
           if [ "$ENABLE_BBG" = "true" ];     then need BBG; fi
           if [ "$ENABLE_REKERNEL" = "true" ];then need REKERNEL; fi
@@ -1307,10 +1383,10 @@ jobs:
             echo "CONFIG_KSU_SUSFS_SUS_PATH=$(cfgv KSU_SUSFS_SUS_PATH)"
             echo "CONFIG_KSU_SUSFS_SUS_MOUNT=$(cfgv KSU_SUSFS_SUS_MOUNT)"
             echo "CONFIG_KSU_SUSFS_SUS_KSTAT=$(cfgv KSU_SUSFS_SUS_KSTAT)"
-            echo "CONFIG_KSU_SUSFS_SUS_MAPS=$(cfgv KSU_SUSFS_SUS_MAPS)"
-            echo "CONFIG_KSU_SUSFS_SUS_PROC=$(cfgv KSU_SUSFS_SUS_PROC)"
-            echo "CONFIG_KSU_SUSFS_SUS_PGRP=$(cfgv KSU_SUSFS_SUS_PGRP)"
+            echo "CONFIG_KSU_SUSFS_TRY_UMOUNT=$(cfgv KSU_SUSFS_TRY_UMOUNT)"
+            echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=$(cfgv KSU_SUSFS_SPOOF_UNAME)"
             echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=$(cfgv KSU_SUSFS_OPEN_REDIRECT)"
+            echo "CONFIG_KSU_SUSFS_SUS_OVERLAYFS=$(cfgv KSU_SUSFS_SUS_OVERLAYFS)"
             echo "CONFIG_KSU_SUSFS_SUS_SU=$(cfgv KSU_SUSFS_SUS_SU)"
             echo "CONFIG_NOMOUNT=$(cfgv NOMOUNT)"
             echo "CONFIG_BBG=$(cfgv BBG)"
@@ -1349,13 +1425,17 @@ jobs:
           if [ "$ENABLE_REKERNEL" = "true" ]; then
             grep -qE ' [Tt] rekernel_report_no_binder_rpc_code(\.[A-Za-z0-9_.]+)?$' out/System.map || { echo "::error::rekernel_report_no_binder_rpc_code not linked"; exit 1; }
           fi
-          # SUSFS must be linked, not merely compiled, and its call sites must be in the namespace/fs paths.
+          # SUSFS must be linked, not merely compiled; names are the real exported functions of this revision (susfs.c + glue).
           if [ "$ENABLE_SUSFS" = "true" ]; then
-            grep -qE ' [Tt] susfs_sus_mount(\.[A-Za-z0-9_.]+)?$' out/System.map || { echo "::error::susfs_sus_mount not linked into vmlinux"; exit 1; }
-            grep -qE ' [Tt] susfs_sus_path(\.[A-Za-z0-9_.]+)?$' out/System.map || { echo "::error::susfs_sus_path not linked into vmlinux"; exit 1; }
+            for sy in susfs_init susfs_add_sus_path susfs_add_sus_mount susfs_add_sus_kstat susfs_try_umount susfs_spoof_uname \
+                      susfs_add_open_redirect susfs_is_current_ksu_domain susfs_is_current_zygote_domain; do
+              grep -qE " [Tt] ${sy}(\.[A-Za-z0-9_.]+)?\$" out/System.map || { echo "::error::$sy not linked into vmlinux (System.map)"; exit 1; }
+              aarch64-linux-gnu-nm out/vmlinux 2>/dev/null | grep -qE " [Tt] ${sy}(\.[A-Za-z0-9_.]+)?\$" || { echo "::error::$sy absent from vmlinux symbol table"; exit 1; }
+            done
             strings -n 6 out/vmlinux | grep -qi 'susfs' || echo "::warning::no 'susfs' string in vmlinux (logging may be compiled out)"
-            grep -q 'susfs_sus_mount' fs/namespace.c || { echo "::error::sus_mount call sites vanished from fs/namespace.c"; exit 1; }
-            echo "SUSFS linked: $(grep -cE ' [Tt] susfs_' out/System.map) susfs_* symbols"
+            grep -q 'CONFIG_KSU_SUSFS_SUS_MOUNT' fs/namespace.c || { echo "::error::sus_mount call sites vanished from fs/namespace.c"; exit 1; }
+            [ -f out/fs/susfs.o ] || { echo "::error::out/fs/susfs.o was not compiled"; exit 1; }
+            echo "SUSFS linked: $(grep -cE ' [Tt] susfs_' out/System.map) susfs_* symbols (version ${SUSFS_VERSION:-unknown}, commit ${SUSFS_HEAD:-unknown})"
           fi
           if [ "$ENABLE_KSUN" = "true" ]; then
             if [ "$ENABLE_KSU_PREINIT" = "true" ]; then
@@ -1378,7 +1458,7 @@ jobs:
             echo "ksun: $KSUN_HEAD ($KSUN_DESCRIBE)  hook mode: Kprobes (in-tree choice)"
             if [ "$ENABLE_SUSFS" = "true" ]; then
               echo "susfs: $SUSFS_REPO @ $SUSFS_HEAD version ${SUSFS_VERSION:-unknown}; fuzz-2 adaptations: $(cat "$ART/susfs-fuzz2.txt" 2>/dev/null | tr '\n' ' ' || echo none)"
-              echo "susfs symbols enabled: KSU_SUSFS KSU_SUSFS_SUS_PATH KSU_SUSFS_SUS_MOUNT KSU_SUSFS_SUS_KSTAT KSU_SUSFS_SUS_MAPS KSU_SUSFS_SUS_PROC KSU_SUSFS_SUS_PGRP KSU_SUSFS_OPEN_REDIRECT KSU_SUSFS_SPOOF_UNAME KSU_SUSFS_ENABLE_LOG KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS (no plain CONFIG_SUSFS exists in this integration)"
+              echo "susfs symbols enabled: $SUSFS_SYMBOLS_ENABLE (+ SUS_OVERLAYFS when OVERLAY_FS=y; SPOOF_CMDLINE_OR_BOOTCONFIG off). Defined by $SUSFS_VERSION: see susfs-symbols.txt. No plain CONFIG_SUSFS and no SUS_MAPS/SUS_PROC/SUS_PGRP/SUS_SU in this revision."
               echo "susfs sus_su: $ENABLE_SUSFS_SUS_SU (env constant)"
             fi
             if [ "$ENABLE_NOMOUNT" = "true" ]; then echo "nomount: $NOMOUNT_TAG @ $NOMOUNT_SHA ($(grep -E 'define NOMOUNT_BASE_VERSION' fs/nomount/nomount.h)); needs the matching NoMount $NOMOUNT_TAG metamodule"; fi
