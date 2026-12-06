@@ -28,10 +28,14 @@ name: Project Aegis Mk2r4 — Xperia XZ1 (msm8998 / yoshino / poplar), h0353914-
 # device-verified (ksu_susfs -> v2.3.0 / NON-GKI). It carries fs/susfs.c + include/linux/susfs*.h in the diff, so no file
 # copies are made.
 #   * That patch targets ReSukiSU d5e9e025 with CONFIG_KSU_MANUAL_HOOK. Seven hunks (exec/open/stat/reboot/read_write/
-#     input/selinux-hooks) reject against a KernelSU-Next KPROBES tree by construction; they are re-anchored by
+#     input/selinux-hooks) are written against a manual-hook tree and cannot apply here; they are re-anchored by
 #     aegis_susfs_v230_port.py and audited as aegis-susfs-port.patch. Any reject outside the vetted file list is fatal.
+#     security/selinux/hooks.c is special-cased: its hunk normally applies by itself, so it is only completed if it did not.
 #   * KernelSU-Next glue is generated from verified anchors in e5f5ec99 (or overridden via SUSFS_GLUE_URL + SUSFS_GLUE_SHA256).
 #     It converts the ReSukiSU static-key/API surface to the real KernelSU-Next surface (see the glue step).
+#   * REVISION NOTE: KernelSU-Next defines ksu_selinux_hide_running / my_setprocattr / my_write_context / my_write_access in
+#     feature/selinux_hide.c (never in the header) and does NOT declare them. Preflight proves they exist and are non-static;
+#     the kernel-side patch declares them itself. A future pin that makes them static fails in Preflight, not at link time.
 #
 # CLANG 22 RESOLUTION: a pinned clang revision can 404 (it did: clang-r596125 is not in refs/heads/main). The clang22
 # arm therefore resolves in three steps — CLANG22_URL override, then the pinned CLANG22_REV (main + mirror-goog-main-llvm-toolchain-source),
@@ -462,25 +466,43 @@ jobs:
           kchk() { grep -qF -- "$2" "KernelSU-Next/$1" || { echo "::error::KernelSU-Next/$1 lacks expected anchor: '$2'"; exit 1; }; }
           kchk kernel/feature/sucompat.c 'ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr'
           kchk kernel/feature/sucompat.c 'ksu_compat_sulog('
+          kchk kernel/feature/sucompat.c 'bool ksu_su_compat_enabled __read_mostly = true;'
           kchk kernel/runtime/ksud_integration.c 'int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr'
           kchk kernel/runtime/ksud_integration.c 'void ksu_handle_sys_read(unsigned int fd)'
           kchk kernel/runtime/ksud_integration.c 'int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code,'
           kchk kernel/runtime/ksud_integration.c 'ksu_selinux_hide_handle_second_stage();'
+          kchk kernel/runtime/ksud_integration.c 'bool ksu_execveat_hook __read_mostly = true;'
           kchk kernel/hook/setuid_hook.c 'ksu_handle_umount(old_uid, new_uid);'
+          kchk kernel/hook/setuid_hook.c '#include "compat/kernel_compat.h"'
           kchk kernel/selinux/selinux.c 'bool is_zygote(const struct cred *cred)'
           kchk kernel/selinux/selinux.c 'void escape_to_root_for_adb_root(void)'
-          kchk kernel/supercall/supercall.c '#ifdef CONFIG_KSU_DEBUG'
+          kchk kernel/core/init.c 'ksu_app_profile_init();'
           kchk kernel/Kbuild '# Keep a new line here!! Because someone may append config'
           kchk kernel/Kconfig 'endchoice'
-          kchk kernel/core/init.c 'ksu_app_profile_init();'
+          # ksu_handle_sys_reboot() lives in supercall.c or dispatch.c depending on the revision; exactly one must carry it.
+          SRC_HITS=0
+          for f in kernel/supercall/supercall.c kernel/supercall/dispatch.c; do
+            if grep -qF 'int ksu_handle_sys_reboot(' "KernelSU-Next/$f"; then SRC_HITS=$((SRC_HITS + 1)); fi
+          done
+          [ "$SRC_HITS" -eq 1 ] || { echo "::error::expected exactly one of supercall.c/dispatch.c to define ksu_handle_sys_reboot() (found $SRC_HITS)"; exit 1; }
           grep -rq '__ksu_is_allow_uid_for_current' KernelSU-Next/kernel/policy/allowlist.h \
             || { echo "::error::KernelSU-Next/kernel/policy/allowlist.h lacks __ksu_is_allow_uid_for_current()"; exit 1; }
           grep -rq 'ksu_uid_should_umount' KernelSU-Next/kernel/policy/allowlist.h \
             || { echo "::error::KernelSU-Next/kernel/policy/allowlist.h lacks ksu_uid_should_umount()"; exit 1; }
-          grep -rq 'ksu_selinux_hide_running' KernelSU-Next/kernel/feature/selinux_hide.h \
-            || { echo "::error::KernelSU-Next/kernel/feature/selinux_hide.h lacks ksu_selinux_hide_running"; exit 1; }
-          grep -rq 'my_setprocattr' KernelSU-Next/kernel/feature/selinux_hide.h \
-            || { echo "::error::KernelSU-Next/kernel/feature/selinux_hide.h lacks my_setprocattr()"; exit 1; }
+          grep -rq 'int ksu_install_fd' KernelSU-Next/kernel/supercall/supercall.h \
+            || { echo "::error::KernelSU-Next/kernel/supercall/supercall.h lacks ksu_install_fd()"; exit 1; }
+          # SUSFS v2.3.0's selinuxfs.c/hooks.c hunks call KernelSU-Next's selinux_hide internals. They are defined in the
+          # .c (never declared in the .h) and must be non-static, otherwise the link fails with "undefined symbol my_setprocattr".
+          SHC=KernelSU-Next/kernel/feature/selinux_hide.c
+          [ -f "$SHC" ] || { echo "::error::$SHC missing"; exit 1; }
+          for sym in ksu_selinux_hide_running my_setprocattr my_write_context my_write_access; do
+            grep -qE "(^|[^A-Za-z0-9_])${sym}([^A-Za-z0-9_]|$)" "$SHC" \
+              || { echo "::error::$SHC does not define $sym (security/selinux/{hooks,selinuxfs}.c reference it)"; exit 1; }
+            if grep -qE "^static[^(]*[^A-Za-z0-9_]${sym}[^A-Za-z0-9_]" "$SHC"; then
+              echo "::error::$sym is static in $SHC; security/selinux/{hooks,selinuxfs}.c need it exported"; exit 1
+            fi
+          done
+          echo "checked selinux_hide internals: ksu_selinux_hide_running my_setprocattr my_write_context my_write_access (all non-static)"
           # --- conflict audit: files SUSFS's sus_mount/sus_path and KernelSU-Next both touch. Recorded, not fatal:
           # the SUSFS step runs first and fails loudly per-hunk if the context really diverged.
           : > "$ART/susfs-conflict-audit.txt"
@@ -500,13 +522,18 @@ jobs:
           chk include/linux/xattr.h 'xattr_full_name'
           chk fs/exec.c 'retval = exec_binprm(bprm);'
           chk fs/exec.c 'static int exec_mmap(struct mm_struct *mm)'
+          chk fs/exec.c 'struct files_struct *displaced;'
           chk fs/open.c 'SYSCALL_DEFINE3(faccessat,'
           chk fs/open.c 'retry:'
           chk fs/stat.c 'retry:'
+          chk fs/stat.c 'int vfs_statx(int dfd, const char __user *filename, int flags,'
           chk kernel/reboot.c 'SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,'
+          chk kernel/reboot.c 'char buffer[256];'
           chk fs/read_write.c 'SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)'
           chk drivers/input/input.c 'static void input_handle_event(struct input_dev *dev,'
           chk security/selinux/hooks.c 'LSM_HOOK_INIT(setprocattr, selinux_setprocattr),'
+          chk security/selinux/hooks.c 'static int selinux_setprocattr(const char *name, void *value, size_t size)'
+          chk include/linux/jump_label.h 'static_branch_likely'
           grep -q '^endmenu' fs/Kconfig || { echo "::error::fs/Kconfig has no endmenu"; exit 1; }
           grep -q '^endmenu' security/Kconfig || { echo "::error::security/Kconfig has no endmenu"; exit 1; }
           grep -q 'endif # NETDEVICES' drivers/net/Kconfig || { echo "::error::drivers/net/Kconfig has no 'endif # NETDEVICES'"; exit 1; }
@@ -828,7 +855,8 @@ jobs:
           grep -E 'FAILED|out of [0-9]+ hunk' "$ART/susfs-kernel-patch-fuzz0.log" || true
           REJ_NOW="$(find . -name '*.rej' -not -path './KernelSU-Next/*' | sed 's#^\./##; s#\.rej$##' | sort -u | tr '\n' ' ')"
           # Files whose v2.3.0 hunks are written against CONFIG_KSU_MANUAL_HOOK / ReSukiSU and are re-anchored here.
-          VETTED="drivers/input/input.c fs/Makefile fs/exec.c fs/open.c fs/read_write.c fs/stat.c kernel/reboot.c security/selinux/hooks.c "
+          # security/selinux/hooks.c is NOT here: its hunk normally applies by itself and is completed in step 4b instead.
+          VETTED="drivers/input/input.c fs/Makefile fs/exec.c fs/open.c fs/read_write.c fs/stat.c kernel/reboot.c "
           dump_rej() { for r in $(find . -name '*.rej' | sort); do echo "--- $r"; sed -n '1,60p' "$r"; done; }
           UNVETTED=""
           for r in $REJ_NOW; do
@@ -838,7 +866,7 @@ jobs:
             echo "kernel series applied fully clean at fuzz 0 (unexpected but fine)"
           elif [ -z "$UNVETTED" ]; then
             echo "rejects confined to the vetted ReSukiSU-coupled set: '${REJ_NOW:-none}'; re-anchoring"
-            PORTFILES="fs/exec.c fs/open.c fs/stat.c kernel/reboot.c fs/read_write.c drivers/input/input.c security/selinux/hooks.c"
+            PORTFILES="fs/exec.c fs/open.c fs/stat.c kernel/reboot.c fs/read_write.c drivers/input/input.c"
             PB="$RUNNER_TEMP/susfs-port-before"; rm -rf "$PB"; mkdir -p "$PB"
             for f in $PORTFILES; do mkdir -p "$PB/$(dirname "$f")"; cp -p "$f" "$PB/$f"; done
             cat > "$RUNNER_TEMP/aegis_susfs_v230_port.py" <<'PY'
@@ -852,6 +880,9 @@ jobs:
           ksu_is_input_hook_enabled as static keys, __ksu_is_allow_uid_for_current(), my_setprocattr(),
           ksu_selinux_hide_running, ksu_handle_execveat(), ksu_handle_post_execveat_sucompat(), ksu_handle_vfs_fstat(),
           and the struct-filename variants of ksu_handle_faccessat()/ksu_handle_stat().
+
+          Includes needed by the blocks (<linux/jump_label.h> for static_branch_*, <linux/susfs_def.h> for
+          susfs_is_current_proc_no_su()) are added in the same anchor as the externs.
 
           Two-phase: every anchor must match exactly once before any file is written."""
           import os, sys
@@ -869,10 +900,14 @@ jobs:
                   sys.exit("susfs-port: %s [%s]: anchor matched %d times (want 1)" % (path, name, n))
               PLAN[p] = PLAN[p].replace(old, new)
 
+          SUSFS_INC = ("#ifdef CONFIG_KSU_SUSFS\n"
+                       "#include <linux/jump_label.h>\n"
+                       "#include <linux/susfs_def.h>\n")
+
           # ---------------- fs/exec.c: externs before exec_mmap, gate in __do_execve_file, post hook after exec_binprm
           edit("fs/exec.c", "externs",
            "static int exec_mmap(struct mm_struct *mm)\n",
-           "#ifdef CONFIG_KSU_SUSFS\n"
+           SUSFS_INC +
            "extern struct static_key_true ksu_su_compat_enabled;\n"
            "extern struct static_key_true susfs_is_sdcard_android_data_not_decrypted;\n"
            "extern int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,\n"
@@ -915,7 +950,7 @@ jobs:
           # ---------------- fs/open.c: struct filename based faccessat hook
           edit("fs/open.c", "externs",
            "SYSCALL_DEFINE3(faccessat,",
-           "#ifdef CONFIG_KSU_SUSFS\n"
+           SUSFS_INC +
            "extern struct static_key_true ksu_su_compat_enabled;\n"
            "extern bool __ksu_is_allow_uid_for_current(uid_t uid);\n"
            "extern int ksu_handle_faccessat(int *dfd, struct filename **filename, int *mode, int *__unused_flags);\n"
@@ -949,7 +984,7 @@ jobs:
           # ---------------- fs/stat.c: struct filename based stat hook + init.rc fstat size hook
           edit("fs/stat.c", "externs",
            "int vfs_statx(int dfd, const char __user *filename, int flags,\n",
-           "#ifdef CONFIG_KSU_SUSFS\n"
+           SUSFS_INC +
            "extern struct static_key_true ksu_is_init_rc_hook_enabled;\n"
            "extern struct static_key_true ksu_su_compat_enabled;\n"
            "extern bool __ksu_is_allow_uid_for_current(uid_t uid);\n"
@@ -1039,38 +1074,9 @@ jobs:
            "\t\tksu_handle_input_handle_event(&type, &code, &value);\n"
            "#endif\n\n")
 
-          # ---------------- security/selinux/hooks.c: route setprocattr through KSU's hide-aware wrapper
-          edit("security/selinux/hooks.c", "extern",
-           "static int selinux_setprocattr(const char *name, void *value, size_t size)\n",
-           "#ifdef CONFIG_KSU_SUSFS\n"
-           "extern bool ksu_selinux_hide_running __read_mostly;\n"
-           "extern int my_setprocattr(const char *name, void *value, size_t size);\n"
-           "#endif // CONFIG_KSU_SUSFS\n\n"
-           "static int selinux_setprocattr(const char *name, void *value, size_t size)\n")
-          edit("security/selinux/hooks.c", "hook",
-           "\tLSM_HOOK_INIT(setprocattr, selinux_setprocattr),\n",
-           "#ifdef CONFIG_KSU_SUSFS\n"
-           "\tLSM_HOOK_INIT(setprocattr, handle_selinux_setprocattr),\n"
-           "#else\n"
-           "\tLSM_HOOK_INIT(setprocattr, selinux_setprocattr),\n"
-           "#endif // CONFIG_KSU_SUSFS\n")
-          edit("security/selinux/hooks.c", "wrapper",
-           "static struct security_hook_list selinux_hooks[] __lsm_ro_after_init = {\n",
-           "#ifdef CONFIG_KSU_SUSFS\n"
-           "static int handle_selinux_setprocattr(const char *name, void *value, size_t size)\n"
-           "{\n"
-           "\tif (likely(!strcmp(name, \"current\") &&\n"
-           "\t\t   current_uid().val >= 10000 &&\n"
-           "\t\t   ksu_selinux_hide_running))\n"
-           "\t\treturn my_setprocattr(name, value, size);\n"
-           "\treturn selinux_setprocattr(name, value, size);\n"
-           "}\n"
-           "#endif // CONFIG_KSU_SUSFS\n\n"
-           "static struct security_hook_list selinux_hooks[] __lsm_ro_after_init = {\n")
-
           for p, s in PLAN.items():
               open(p, "w").write(s)
-          print("susfs-port: re-anchored exec/open/stat/reboot/read_write/input/selinux-hooks")
+          print("susfs-port: re-anchored exec/open/stat/reboot/read_write/input")
           PY
             python3 -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$RUNNER_TEMP/aegis_susfs_v230_port.py"
             python3 -I "$RUNNER_TEMP/aegis_susfs_v230_port.py" "$KDIR"
@@ -1087,8 +1093,7 @@ jobs:
           # hard evidence for every re-anchored site
           for pat in 'fs/exec.c:orig_flow' 'fs/exec.c:ksu_handle_post_execveat_sucompat' 'fs/open.c:ksu_handle_faccessat' \
                      'fs/stat.c:ksu_handle_stat' 'fs/stat.c:ksu_handle_vfs_fstat' 'kernel/reboot.c:ksu_handle_sys_reboot' \
-                     'fs/read_write.c:ksu_handle_sys_read' 'drivers/input/input.c:ksu_handle_input_handle_event' \
-                     'security/selinux/hooks.c:handle_selinux_setprocattr'; do
+                     'fs/read_write.c:ksu_handle_sys_read' 'drivers/input/input.c:ksu_handle_input_handle_event'; do
             f="${pat%%:*}"; s="${pat#*:}"
             grep -q "$s" "$f" || { echo "::error::$f lacks $s after porting"; exit 1; }
           done
@@ -1098,6 +1103,71 @@ jobs:
           [ -n "$SUSFS_VERSION" ] || { echo "::error::no SUSFS_VERSION in include/linux/susfs.h"; exit 1; }
           echo "SUSFS_VERSION=$SUSFS_VERSION" >> "$GITHUB_ENV"
           echo "SUSFS core installed: fs/susfs.c include/linux/susfs.h include/linux/susfs_def.h (version $SUSFS_VERSION)"
+
+          # ---- 4b. security/selinux/hooks.c: the series normally applies this itself. Add whichever of the two pieces is
+          # missing (extern+wrapper, LSM_HOOK_INIT swap) so a partially-applied or rejected hunk still ends up correct.
+          H=security/selinux/hooks.c
+          if ! grep -q 'my_setprocattr' "$H"; then
+            python3 - <<'PY'
+          import sys
+          p = "security/selinux/hooks.c"
+          s = open(p).read()
+          anchor = "static int selinux_setprocattr(const char *name, void *value, size_t size)\n"
+          if s.count(anchor) != 1:
+              sys.exit("hooks.c: selinux_setprocattr definition anchor matched %d times" % s.count(anchor))
+          s = s.replace(anchor,
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "extern bool ksu_selinux_hide_running __read_mostly;\n"
+              "extern int my_setprocattr(const char *name, void *value, size_t size);\n"
+              "#endif // CONFIG_KSU_SUSFS\n\n" + anchor)
+          open(p, "w").write(s)
+          print("hooks.c: externs added")
+          PY
+          fi
+          if ! grep -q 'static int handle_selinux_setprocattr' "$H"; then
+            python3 - <<'PY'
+          import sys
+          p = "security/selinux/hooks.c"
+          s = open(p).read()
+          anchor = "static struct security_hook_list selinux_hooks[] __lsm_ro_after_init = {\n"
+          if s.count(anchor) != 1:
+              sys.exit("hooks.c: selinux_hooks[] anchor matched %d times" % s.count(anchor))
+          s = s.replace(anchor,
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "static int handle_selinux_setprocattr(const char *name, void *value, size_t size)\n"
+              "{\n"
+              "\tif (likely(!strcmp(name, \"current\") &&\n"
+              "\t\t   current_uid().val >= 10000 &&\n"
+              "\t\t   ksu_selinux_hide_running))\n"
+              "\t\treturn my_setprocattr(name, value, size);\n"
+              "\treturn selinux_setprocattr(name, value, size);\n"
+              "}\n"
+              "#endif // CONFIG_KSU_SUSFS\n\n" + anchor)
+          open(p, "w").write(s)
+          print("hooks.c: setprocattr wrapper added")
+          PY
+          fi
+          if ! grep -q 'LSM_HOOK_INIT(setprocattr, handle_selinux_setprocattr),' "$H"; then
+            python3 - <<'PY'
+          import sys
+          p = "security/selinux/hooks.c"
+          s = open(p).read()
+          old = "\tLSM_HOOK_INIT(setprocattr, selinux_setprocattr),\n"
+          if s.count(old) != 1:
+              sys.exit("hooks.c: LSM_HOOK_INIT(setprocattr) anchor matched %d times" % s.count(old))
+          s = s.replace(old,
+              "#ifdef CONFIG_KSU_SUSFS\n"
+              "\tLSM_HOOK_INIT(setprocattr, handle_selinux_setprocattr),\n"
+              "#else\n" + old + "#endif // CONFIG_KSU_SUSFS\n")
+          open(p, "w").write(s)
+          print("hooks.c: setprocattr hook swapped")
+          PY
+          fi
+          grep -q 'LSM_HOOK_INIT(setprocattr, handle_selinux_setprocattr),' "$H" \
+            || { echo "::error::$H still routes setprocattr to selinux_setprocattr"; exit 1; }
+          grep -q 'my_setprocattr(name, value, size)' "$H" \
+            || { echo "::error::$H setprocattr wrapper does not call my_setprocattr"; exit 1; }
+          if REJ="$(find . -name '*.rej')"; [ -n "$REJ" ]; then echo "::error::reject files remain after 4b: $REJ"; exit 1; fi
 
           # ---- 5. build wiring (the series' fs/Makefile hunk may not match this tree), idempotent
           python3 - <<'PY'
@@ -1119,7 +1189,7 @@ jobs:
             GLUE="$SF/glue-override.patch"
           else
             python3 - <<'PY' > "$SF/ksun-legacy-susfs-v230.patch"
-          import difflib, os
+          import difflib, os, sys
 
           root = "KernelSU-Next"
           FILES = {}
@@ -1132,6 +1202,18 @@ jobs:
               if n != 1:
                   raise SystemExit(f"ksun-glue: {rel} [{name}]: anchor matched {n} times (want 1)")
               FILES[rel] = FILES[rel].replace(old, new)
+
+          def edit_any(rels, name, old, new):
+              """Apply an edit to the single file among rels where the anchor is unique. Returns that rel."""
+              for rel in rels:
+                  p = os.path.join(root, rel)
+                  if rel not in FILES:
+                      FILES[rel] = open(p, "r", encoding="utf-8").read()
+                  if FILES[rel].count(old) == 1:
+                      FILES[rel] = FILES[rel].replace(old, new)
+                      print(f"# glue target for {name}: {rel}", file=sys.stderr)
+                      return rel
+              raise SystemExit(f"ksun-glue: {name}: no unique anchor in {rels}")
 
           # --- Kconfig: the v2.3.0 surface, exactly the symbols the kernel side reports from susfs_get_enabled_features()
           edit("kernel/Kconfig", "susfs-menu", "endchoice\n\nendmenu", """endchoice
@@ -1236,12 +1318,9 @@ jobs:
                "\tksu_app_profile_init();\n\n\tif (ksu_late_loaded) {",
                "\tksu_app_profile_init();\n\n#ifdef CONFIG_KSU_SUSFS\n\tsusfs_init();\n#endif\n\n\tif (ksu_late_loaded) {")
 
-          # --- selinux: SUSFS SID cache (appended at EOF, no anchor to drift)
-          edit("kernel/selinux/selinux.c", "susfs-sids",
-               "\tcommit_creds(cred);\n}\n",
-               """\tcommit_creds(cred);
-          }
-
+          # --- selinux: SUSFS SID cache, appended at EOF (this file uses 4-space indents, so no tail anchor is trusted)
+          p = os.path.join(root, "kernel/selinux/selinux.c")
+          FILES["kernel/selinux/selinux.c"] = open(p, "r", encoding="utf-8").read() + """
           #ifdef CONFIG_KSU_SUSFS
           #define KERNEL_INIT_DOMAIN "u:r:init:s0"
           #define KERNEL_ZYGOTE_DOMAIN "u:r:zygote:s0"
@@ -1297,9 +1376,13 @@ jobs:
           void susfs_set_init_sid(void) { susfs_set_sid(KERNEL_INIT_DOMAIN, &susfs_init_sid); }
           bool susfs_is_current_init_domain(void) { return unlikely(susfs_get_current_sid() == susfs_init_sid); }
           void susfs_set_kernel_sid(void) { susfs_set_sid(KERNEL_KERNEL_DOMAIN, &susfs_kernel_sid); }
-          #endif""")
+          #endif
+          """
 
           # --- ksud_integration: static keys the kernel side binds to, vfs_fstat size hook, SID caching
+          edit("kernel/runtime/ksud_integration.c", "include",
+               "#include <linux/rcupdate.h>\n",
+               "#include <linux/rcupdate.h>\n#ifdef CONFIG_KSU_SUSFS\n#include <linux/jump_label.h>\n#endif\n")
           edit("kernel/runtime/ksud_integration.c", "static-keys",
                "bool __maybe_unused ksu_vfs_read_hook = true;\nbool ksu_input_hook __read_mostly = true;\nbool ksu_execveat_hook __read_mostly = true;\n",
                """bool __maybe_unused ksu_vfs_read_hook = true;
@@ -1356,11 +1439,8 @@ jobs:
                "void ksu_stop_input_hook_runtime()\n{\n",
                "void ksu_stop_input_hook_runtime()\n{\n#ifdef CONFIG_KSU_SUSFS\n\tstatic_branch_disable(&ksu_is_input_hook_enabled);\n#endif\n")
 
-          # --- supercall: SUSFS_MAGIC command dispatch
-          edit("kernel/supercall/supercall.c", "include",
-               '#include "sulog/event.h"\n',
-               '#include "sulog/event.h"\n#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs.h>\n#endif\n')
-          edit("kernel/supercall/supercall.c", "reboot-dispatch",
+          # --- supercall dispatch: whichever file owns ksu_handle_sys_reboot() in this revision
+          DISP = edit_any(["kernel/supercall/supercall.c", "kernel/supercall/dispatch.c"], "reboot-dispatch",
                "\tif (magic1 != KSU_INSTALL_MAGIC1)\n\t\treturn 0;\n\n#ifdef CONFIG_KSU_DEBUG",
                """\tif (magic1 != KSU_INSTALL_MAGIC1)
           \t\treturn 0;
@@ -1410,6 +1490,9 @@ jobs:
           #endif
 
           #ifdef CONFIG_KSU_DEBUG""")
+          edit(DISP, "susfs-include",
+               '#include "sulog/event.h"\n',
+               '#include "sulog/event.h"\n#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs.h>\n#endif\n')
 
           # --- setuid_hook: try_umount helper, susfs work, zygote/umount marking
           edit("kernel/hook/setuid_hook.c", "include",
@@ -1490,7 +1573,7 @@ jobs:
           # --- sucompat: static key conversion, struct-filename faccessat/stat, execveat + post-exec entry points
           edit("kernel/feature/sucompat.c", "include",
                '#include "util.h"\n',
-               '#include "util.h"\n#ifdef CONFIG_KSU_SUSFS\n#include <linux/susfs.h>\n#endif\n')
+               '#include "util.h"\n#ifdef CONFIG_KSU_SUSFS\n#include <linux/jump_label.h>\n#include <linux/susfs.h>\n#endif\n')
           edit("kernel/feature/sucompat.c", "static-key",
                "bool ksu_su_compat_enabled __read_mostly = true;\n",
                "DEFINE_STATIC_KEY_TRUE(ksu_su_compat_enabled);\n")
@@ -1616,16 +1699,17 @@ jobs:
                "// sucompat: permitted process can execute 'su' to gain root access.\n",
                """/* SUSFS v2.3.0 exec hook: the ksud/init tracker first, then sucompat. Both are
            * idempotent, so the kprobe path reaching them as well is harmless. */
+          extern int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,
+          \t\t\t\t      void *argv, void *envp, int *flags);
+
           int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
           \t\t\tvoid *envp, int *flags)
           {
-              (void)ksu_handle_execveat_ksud(fd, filename_ptr,
-          \t\t\t\t     (struct user_arg_ptr *)argv,
-          \t\t\t\t     (struct user_arg_ptr *)envp, flags);
+              (void)ksu_handle_execveat_ksud(fd, filename_ptr, argv, envp, flags);
               return ksu_handle_execveat_sucompat(fd, filename_ptr, argv, envp, flags);
           }
 
-          /* Post-exec: hand the su session fd to userspace once the exec succeeded. */
+          /* Post-exec: hand the manager fd over once the exec actually succeeded. */
           int ksu_handle_post_execveat_sucompat(int *fd, struct filename **filename_ptr,
           \t\t\t\tvoid *argv, void *envp, int *flags, int *retval)
           {
@@ -1641,6 +1725,8 @@ jobs:
           for rel, new_s in FILES.items():
               old_lines = open(os.path.join(root, rel), "r", encoding="utf-8").read().splitlines(True)
               new_lines = new_s.splitlines(True)
+              if old_lines == new_lines:
+                  continue
               diff = difflib.unified_diff(old_lines, new_lines, fromfile=f"a/{rel}", tofile=f"b/{rel}")
               print("".join(diff), end="")
           PY
@@ -1668,11 +1754,14 @@ jobs:
           grep -qs 'susfs' drivers/kernelsu/Makefile drivers/kernelsu/Kbuild \
             || { echo "::error::KernelSU-Next kernel/Makefile|Kbuild does not build any SUSFS glue"; exit 1; }
           grep -q 'susfs_init()' drivers/kernelsu/core/init.c || { echo "::error::susfs_init() not wired into core/init.c"; exit 1; }
-          grep -q 'SUSFS_MAGIC' drivers/kernelsu/supercall/supercall.c || { echo "::error::SUSFS_MAGIC dispatch missing"; exit 1; }
+          grep -qs 'SUSFS_MAGIC' drivers/kernelsu/supercall/supercall.c drivers/kernelsu/supercall/dispatch.c \
+            || { echo "::error::SUSFS_MAGIC dispatch missing"; exit 1; }
           grep -q 'DEFINE_STATIC_KEY_TRUE(ksu_su_compat_enabled)' drivers/kernelsu/feature/sucompat.c \
             || { echo "::error::ksu_su_compat_enabled is not a static key"; exit 1; }
           grep -q 'ksu_handle_execveat(int \*fd, struct filename \*\*filename_ptr' drivers/kernelsu/feature/sucompat.c \
             || { echo "::error::ksu_handle_execveat() not provided by the glue"; exit 1; }
+          grep -q 'susfs_set_current_proc_umounted()' drivers/kernelsu/hook/setuid_hook.c \
+            || { echo "::error::setresuid susfs work missing"; exit 1; }
           grep -q 'CONFIG_KSU_SUSFS_SUS_MOUNT' fs/namespace.c || { echo "::error::sus_mount hunks are not present in fs/namespace.c"; exit 1; }
 
           # ---- 8. symbols this revision actually defines must include every one this workflow relies on
@@ -1681,7 +1770,6 @@ jobs:
           for s in $SUSFS_SYMBOLS_REQUIRED; do
             grep -qxF "$s" "$ART/susfs-symbols.txt" || { echo "::error::Required SUSFS symbol missing: $s"; exit 1; }
           done
-          # Symbols that must NOT exist here (they would be silently dead otherwise)
           for s in KSU_SUSFS_SUS_MAPS KSU_SUSFS_SUS_PROC KSU_SUSFS_SUS_PGRP KSU_SUSFS_SUS_SU; do
             if grep -qxF "$s" "$ART/susfs-symbols.txt"; then
               echo "::warning::$s exists in this integration but is not in SUSFS_SYMBOLS_ENABLE; review"
@@ -2360,7 +2448,7 @@ jobs:
             echo "- defconfig: \`$IN_BASE_DEFCONFIG $IN_CONFIG_FRAGMENTS\`  dtb: \`$DTB_NAME\`  lto_mode: \`$LTO_MODE\`"
             echo "- KernelSU-Next: \`${KSUN_HEAD:-n/a}\` (\`${KSUN_DESCRIBE:-n/a}\`), hook mode Kprobes (the branch's own choice), preinit runner: \`$ENABLE_KSU_PREINIT\`"
             echo "- SUSFS: \`$SUSFS_REPO\` @ \`${SUSFS_HEAD:-n/a}\` version \`${SUSFS_VERSION:-n/a}\` (enabled: $ENABLE_SUSFS, sus_su: $ENABLE_SUSFS_SUS_SU)"
-            if [ -f "$ART/aegis-susfs-port.patch" ]; then echo "  - re-anchored hunks (audit \`aegis-susfs-port.patch\`, $(grep -c '^@@' "$ART/aegis-susfs-port.patch") hunks): exec.c, open.c, stat.c, reboot.c, read_write.c, input.c, selinux/hooks.c"; fi
+            if [ -f "$ART/aegis-susfs-port.patch" ]; then echo "  - re-anchored hunks (audit \`aegis-susfs-port.patch\`, $(grep -c '^@@' "$ART/aegis-susfs-port.patch") hunks): exec.c, open.c, stat.c, reboot.c, read_write.c, input.c; selinux/hooks.c completed separately"; fi
             if [ -f "$ART/susfs-symbols.txt" ]; then echo "  - symbols this integration defines: \`$(tr '\n' ' ' < "$ART/susfs-symbols.txt")\`"; fi
             if [ -f "$ART/susfs-conflict-audit.txt" ]; then echo "  - overlap audit:"; echo '```'; cat "$ART/susfs-conflict-audit.txt"; echo '```'; fi
             echo "- NoMount: \`$NOMOUNT_TAG\` @ \`$NOMOUNT_SHA\` (enabled: $ENABLE_NOMOUNT)"
