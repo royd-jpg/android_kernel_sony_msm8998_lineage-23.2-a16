@@ -186,7 +186,7 @@ on:
       build_date:
         description: "Build timestamp, date(1) style e.g. 'Wed Oct 28 12:00:00 UTC 2026', or 'Now'. Empty = fixed default (reproducible)."
         required: false
-        default: 'Mon Nov 16 10:36:49 PST 2026'
+        default: 'Thu Dec 10 02:10:27 CST 2026'
         type: string
       ak3_ref:
         description: "AnyKernel3 upstream branch or tag (osm0sis/AnyKernel3). Resolved commit is logged. Default master is mutable."
